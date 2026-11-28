@@ -1,0 +1,9 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Pinned SHA-256 digest of the bundled SenseVoice vocabulary input"
+condition = "AND"
+paths = ['''^ops[/\\]install-wechat-sensevoice\.sh$''']
+regexTarget = "line"
+regexes = ['''^\s*tokens_sha=[a-f0-9]{64}\s*$''']

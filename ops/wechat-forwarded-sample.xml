@@ -1,0 +1,17 @@
+<msg>
+  <appmsg>
+    <type>19</type><title>合成班群记录</title>
+    <recorditem><recordinfo><datalist>
+      <dataitem datatype="17"><datatitle>补充要求</datatitle><sourcename>测试老师</sourcename>
+        <recordxml><recordinfo><datalist>
+          <dataitem datatype="1"><datadesc>周五交练习册</datadesc><sourcename>测试同学</sourcename></dataitem>
+          <dataitem datatype="2"><datadesc>[Photo]</datadesc><sourcename>测试老师</sourcename><cdnurl>https://files.invalid/synthetic</cdnurl></dataitem>
+          <dataitem datatype="34"/>
+        </datalist></recordinfo></recordxml>
+      </dataitem>
+      <dataitem datatype="17"><datatitle>旧记录</datatitle><sourcename>测试老师</sourcename></dataitem>
+      <dataitem datatype="8"><datatitle>课堂通知.pdf</datatitle></dataitem>
+      <dataitem datatype="1"><datadesc>交到讲台</datadesc><sourcename>测试老师</sourcename></dataitem>
+    </datalist></recordinfo></recorditem>
+  </appmsg>
+</msg>

@@ -1,0 +1,30 @@
+[Unit]
+Description=Agent WeChat isolated MCP account
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mcp-wx
+Group=mcp-wx
+WorkingDirectory=/var/lib/mcp-wx
+Environment=HOME=/var/lib/mcp-wx
+Environment=PATH=/opt/mcp-hub/runtime/bin:/usr/bin:/bin
+ExecStart=/opt/mcp-hub/wx/node_modules/.bin/wx serve --server-config /var/lib/mcp-wx/.config/agent-wechat/server/config.toml
+Restart=on-failure
+RestartSec=3
+UMask=0077
+MemorySwapMax=0
+LimitCORE=0
+CoredumpFilter=0x0
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/mcp-wx
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target

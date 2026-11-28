@@ -1,0 +1,28 @@
+[Unit]
+Description=StickOS MCP Hub OAuth and TOTP gateway
+After=network.target
+
+[Service]
+Type=simple
+User=mcp-hub
+Group=mcp-hub
+WorkingDirectory=/opt/mcp-hub/app
+Environment=HOME=/var/lib/mcp-hub
+Environment=MCP_AUTH_CONFIG=/var/lib/mcp-hub/.config/mcp-auth/auth.json
+Environment=MCP_HUB_CONFIG=/var/lib/mcp-hub/.config/mcp-auth/hub.json
+ExecStart=/usr/bin/node /opt/mcp-hub/app/dist/main.js
+Restart=on-failure
+RestartSec=3
+UMask=0077
+MemorySwapMax=0
+LimitCORE=0
+CoredumpFilter=0x0
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/mcp-hub
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

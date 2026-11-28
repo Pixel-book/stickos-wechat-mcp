@@ -1,0 +1,24 @@
+{
+  "publicOrigin": "https://mcp.example.test",
+  "port": 6175,
+  "proxy": "cloudflare",
+  "corsOrigins": [
+    "https://chatgpt.com",
+    "https://claude.ai",
+    "https://gemini.google.com"
+  ],
+  "statePath": "/var/lib/mcp-hub/.config/mcp-auth/state.db",
+  "wechat": {
+    "accountId": "mcp-wechat",
+    "endpoint": "http://127.0.0.1:6174/v1",
+    "tokenFile": "/var/lib/mcp-hub/.config/mcp-auth/wx.token",
+    "sendWhitelist": ["filehelper"],
+    "sendsPerMinute": 5,
+    "management": {
+      "dataDir": "/var/lib/mcp-hub/wechat-private",
+      "keyFile": "/var/lib/mcp-hub/.config/mcp-auth/wechat-data.key",
+      "pollMs": 10000,
+      "additionalAccounts": []
+    }
+  }
+}

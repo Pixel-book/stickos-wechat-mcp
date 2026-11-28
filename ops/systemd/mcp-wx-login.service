@@ -1,0 +1,37 @@
+[Unit]
+Description=Optional StickOS WeChat QR login operator
+After=network.target mcp-wx.service
+ConditionPathExists=/var/lib/mcp-wx-login/config.json
+StartLimitIntervalSec=300
+StartLimitBurst=4
+
+[Service]
+Type=simple
+User=mcp-wx-login
+Group=mcp-wx-login
+Environment=MCP_WX_LOGIN_CONFIG=/var/lib/mcp-wx-login/config.json
+Environment=MCP_HUB_SYSTEMD_CREDENTIALS=1
+WorkingDirectory=/opt/mcp-wx-login/app
+ExecStart=/usr/bin/node /opt/mcp-wx-login/app/dist/wechat-login.js
+LoadCredentialEncrypted=wx-login-portal.token:/etc/mcp-wx-login/credentials/wx-login-portal.token.cred
+LoadCredentialEncrypted=wx-login-state.key:/etc/mcp-wx-login/credentials/wx-login-state.key.cred
+LoadCredentialEncrypted=wx-login-primary-read.token:/etc/mcp-wx-login/credentials/wx-login-primary-read.token.cred
+LoadCredentialEncrypted=wx-login-primary-login.token:/etc/mcp-wx-login/credentials/wx-login-primary-login.token.cred
+Restart=on-failure
+RestartSec=5
+UMask=0077
+MemorySwapMax=0
+LimitCORE=0
+CoredumpFilter=0x0
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+StateDirectory=mcp-wx-login-state
+StateDirectoryMode=0700
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+
+[Install]
+WantedBy=multi-user.target

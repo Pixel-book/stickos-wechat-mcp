@@ -1,0 +1,14 @@
+{
+  "port": 6176,
+  "nativeEndpoint": "http://127.0.0.1:6174/v1",
+  "accessTokenFile": "/var/lib/mcp-wx-login/.config/mcp-auth/wx-login-portal.token",
+  "stateDir": "/var/lib/mcp-wx-login-state",
+  "stateKeyFile": "/var/lib/mcp-wx-login/.config/mcp-auth/wx-login-state.key",
+  "accounts": [
+    {
+      "id": "account-example",
+      "readTokenFile": "/var/lib/mcp-wx-login/.config/mcp-auth/wx-login-primary-read.token",
+      "loginTokenFile": "/var/lib/mcp-wx-login/.config/mcp-auth/wx-login-primary-login.token"
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+# Insert before the general rule for this same hostname.
+- hostname: mcp.example.test
+  path: '^/(?:wechat/(?:mcp|manage(?:/(?:session|policy|send|login|qr|close|events))?)|oauth/(?:authorize|token|register|revoke)|\.well-known/(?:oauth-authorization-server|oauth-protected-resource/wechat/mcp))$'
+  service: http://127.0.0.1:6175
+# Optional second account after explicit approval. Replace ACCOUNT_RESOURCE_ID with the exact ID from the signed-in management page.
+# - hostname: mcp.example.test
+#   path: '^/(?:\.well-known/oauth-protected-resource/)?wechat/accounts/ACCOUNT_RESOURCE_ID/mcp$'
+#   service: http://127.0.0.1:6175
