@@ -1,6 +1,6 @@
 {
   "name": "stickos-mcp-hub",
-  "version": "0.3.95",
+  "version": "0.3.96",
   "private": true,
   "type": "module",
   "engines": {

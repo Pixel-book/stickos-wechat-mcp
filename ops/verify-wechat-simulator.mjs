@@ -1527,7 +1527,7 @@ acceptance: try {
   const claimed = vault.claimDraft(waiting.approvalId, Date.now());
   assert.equal(claimed.payload.text, interruptedSend.text);
   assert.equal(vault.draft(waiting.approvalId, Date.now()).payload, undefined);
-  const sendKey = sha256(JSON.stringify([accountId, interruptedSend.idempotencyKey]));
+  const sendKey = sha256(JSON.stringify([accountId, claimed.grantId, interruptedSend.idempotencyKey]));
   const sent = await (await nativeCall(primary + '/sends', { token: scoped, status: [200, 202],
     body: { threadId: 'filehelper', text: interruptedSend.text }, headers: { 'Idempotency-Key': sendKey } })).json();
   await poll('native result exists before restart', async () => {

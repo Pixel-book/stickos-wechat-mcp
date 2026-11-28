@@ -6100,6 +6100,50 @@ test('owner approval defends against message instructions, forged web requests a
   assert.equal((await req(f, manage + '/events', { headers: { Cookie: sid } })).status, 401);
 });
 
+test('approval drafts isolate native receipts by grant and still recover a pre-upgrade receipt', async (t) => {
+  const f = await fixture(t);
+  const firstClient = await oauth(t, f);
+  f.advance(31_000);
+  const secondClient = await oauth(t, f);
+  const request = { chatId: 'filehelper', idempotencyKey: 'shared-approval-key' };
+  const first = await firstClient('wechat_send_message', { ...request, text: 'First approved fixture' });
+  const second = await secondClient('wechat_send_message', { ...request, text: 'Second approved fixture' });
+  assert.equal(first.state, 'awaiting_owner_approval');
+  assert.equal(second.state, 'awaiting_owner_approval');
+  assert.notEqual(first.approvalId, second.approvalId);
+
+  const previous = await firstClient('wechat_send_message', { ...request, idempotencyKey: 'old-approval-key', text: 'Older fixture' });
+  const vault = f.primary.vault;
+  const claimed = vault.claimDraft(previous.approvalId, f.now());
+  assert.ok(claimed);
+  // Recreate the encrypted receipt stub written by the previous release after claiming a draft.
+  const oldReceipt = vault.seal('drafts', claimed.id, { grantId: claimed.grantId, idempotencyKey: claimed.idempotencyKey,
+    recipientKey: vault.keyed('chat', request.chatId) });
+  vault.db.prepare('UPDATE drafts SET data = ? WHERE id = ?').run(oldReceipt, claimed.id);
+  const oldKey = createHash('sha256').update(JSON.stringify([f.accountA.id, claimed.idempotencyKey])).digest('hex');
+  f.calls.receipts.set(oldKey, { id: 'old-native-receipt', state: 'accepted', destination: request.chatId });
+
+  f.advance(31_000);
+  const { sid } = await signIn(f);
+  const page = await dashboard(f, sid);
+  const approve = ({ approvalId }) => form(f, manage + '/send', sid, {
+    csrf: page.csrf, account: page.account, draftId: approvalId, action: 'approve',
+  });
+  assert.equal((await approve(first)).status, 303);
+  f.calls.hideReceipt = true;
+  assert.equal((await approve(second)).status, 303);
+  assert.deepEqual(f.calls.sends.map(({ text }) => text), ['First approved fixture', 'Second approved fixture']);
+  assert.equal((await secondClient('wechat_get_send_status', { approvalId: second.approvalId })).deliveryStatus, 'unknown');
+
+  f.calls.hideReceipt = false;
+  await f.restartHub();
+  assert.equal((await firstClient('wechat_get_send_status', { approvalId: first.approvalId })).sendId, 'send-1');
+  assert.equal((await secondClient('wechat_get_send_status', { approvalId: second.approvalId })).sendId, 'send-2');
+  assert.equal((await firstClient('wechat_get_send_status', { approvalId: previous.approvalId })).sendId, 'old-native-receipt');
+  assert.equal((await secondClient('wechat_get_send_status', { approvalId: first.approvalId })).error, 'draft_missing');
+  assert.equal(f.calls.sendRequests, 2);
+});
+
 test('batch text drafts use exact contact IDs, require per-recipient approval and honor revocation on send', async (t) => {
   const f = await fixture(t);
   const call = await oauth(t, f);
@@ -7864,7 +7908,9 @@ test('chat login requires write authorization and can only request a saved devic
   const f = await fixture(t);
   const owner = await oauth(t, f);
   f.advance(31_000);
-  const reader = await oauth(t, f, 'wechat:read');
+  const reader = await oauth(t, f, 'wechat:read wechat:send', { allowSend: false });
+  assert.match(reader.consent, /name="allow_send" value="yes">/);
+  assert.equal(reader.tokens.scope, 'wechat:read');
   const saved = { method: 'saved-device' };
   const online = await owner('wechat_request_login', saved);
   assert.equal(online.state, 'online');

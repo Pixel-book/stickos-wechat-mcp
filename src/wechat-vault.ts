@@ -143,6 +143,7 @@ export interface SendDraft {
   grantId: string;
   idempotencyKey: string;
   direct?: true;
+  nativeKeyScope?: 'grant';
   payload?: SendPayload;
   recipientKey?: string;
   state: 'upload' | 'pending' | 'running' | 'done' | 'denied';
@@ -728,10 +729,12 @@ export class WxVault {
       const { count, bytes } = this.db.prepare("SELECT count(*) AS count, coalesce(sum(length(data)), 0) AS bytes FROM drafts WHERE state IN ('upload','pending')")
         .get() as { count: number; bytes: number };
       if (count >= 32) return 'queue_full' as const;
-      const data = this.seal('drafts', id, { grantId, idempotencyKey, payload });
+      const draft = { id, grantId, idempotencyKey, nativeKeyScope: 'grant', payload, state: initial,
+        created: at, expires: at + draftLifetime } satisfies SendDraft;
+      const data = this.seal('drafts', id, { grantId, idempotencyKey, nativeKeyScope: draft.nativeKeyScope, payload });
       if (bytes + data.length > pendingDraftByteLimit) return 'queue_full' as const;
-      this.db.prepare('INSERT INTO drafts VALUES (?, ?, ?, ?, ?, ?, ?)').run(id, key, fingerprint, at, at + draftLifetime, initial, data);
-      return { id, grantId, idempotencyKey, payload, state: initial, created: at, expires: at + draftLifetime } satisfies SendDraft;
+      this.db.prepare('INSERT INTO drafts VALUES (?, ?, ?, ?, ?, ?, ?)').run(id, key, fingerprint, draft.created, draft.expires, draft.state, data);
+      return draft;
     }).immediate();
   }
 
@@ -765,8 +768,8 @@ export class WxVault {
     return this.db.transaction(() => {
       const draft = this.readDraft(id, at);
       if (draft?.state !== 'upload' || !draft.payload) return 'draft_missing';
-      const { grantId, idempotencyKey, payload } = draft;
-      const data = this.seal('drafts', id, { grantId, idempotencyKey, payload: { ...payload, attachment } });
+      const { grantId, idempotencyKey, nativeKeyScope, payload } = draft;
+      const data = this.seal('drafts', id, { grantId, idempotencyKey, nativeKeyScope, payload: { ...payload, attachment } });
       const { bytes } = this.db.prepare("SELECT coalesce(sum(length(data)), 0) AS bytes FROM drafts WHERE id <> ? AND expires > ? AND state IN ('upload','pending')")
         .get(id, at) as { bytes: number };
       if (bytes + data.length > pendingDraftByteLimit) return 'approval_queue_full';
@@ -785,14 +788,15 @@ export class WxVault {
 
   private decodeDraft(row: DraftRow): SendDraft {
     const { id, state, created, expires } = row;
-    const data = this.open<Pick<SendDraft,'grantId'|'idempotencyKey'|'payload'|'result'|'direct'|'recipientKey'>>('drafts', id, row.data);
+    const data = this.open<Pick<SendDraft, 'grantId' | 'idempotencyKey' | 'payload' | 'result' | 'direct' | 'recipientKey' | 'nativeKeyScope'>>(
+      'drafts', id, row.data);
     return { id, state, created, expires, ...data };
   }
 
   private draftReceipt(draft: SendDraft, result?: object) {
-    const { grantId, idempotencyKey, direct, payload } = draft;
+    const { grantId, idempotencyKey, direct, nativeKeyScope, payload } = draft;
     const recipientKey = payload ? this.keyed('chat', payload.chatId) : draft.recipientKey;
-    return this.seal('drafts', draft.id, { grantId, idempotencyKey, direct, recipientKey, result });
+    return this.seal('drafts', draft.id, { grantId, idempotencyKey, direct, nativeKeyScope, recipientKey, result });
   }
 
   private revokePendingSends(now: number, revoked: (chatId: string) => boolean) {

@@ -22,6 +22,7 @@ npm test
 
 - MCP 使用 `https://mcp.example.test/wechat/mcp` 格式。
 - 手机管理入口使用同域的 `/wechat/manage`，需要验证器动态码。
+- [公开代码评审与发布流程](docs/REVIEW.md)
 - [工具清单与客户端兼容性](docs/TOOLS.md) 说明权限、附件输出和未覆盖的原生能力。
 
 网关负责自身创建的副本。微信原生资料库和 AI 客户端各自适用其留存规则。图片、音频等内容是否进入模型上下文取决于宿主支持。

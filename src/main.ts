@@ -17,6 +17,7 @@ import { WechatAccounts } from './wechat-account.js';
 import type { WebhookPost } from './wechat-event-transport.js';
 import { maxWechatRequestBytes } from './wechat-media.js';
 import { WxLogin } from './wechat-login.js';
+import { handleWechatMcp } from './wechat-mcp-http.js';
 import { WxNotifications } from './wechat-notifications.js';
 import { createWechatPortal } from './wechat-portal.js';
 
@@ -130,7 +131,7 @@ export function createHub(config: HubConfig, auth: AuthConfig, now = Date.now, e
       res.locals.principal = principal;
       next();
     }, parse, async (req, res) => {
-      if (wechat) await wechat.handle(req, res, res.locals.principal);
+      if (wechat) await handleWechatMcp(req, res, () => wechat.createMcpServer(res.locals.principal));
       else await backends.get(resource.name)!.handle(req, res, res.locals.principal);
     });
   }

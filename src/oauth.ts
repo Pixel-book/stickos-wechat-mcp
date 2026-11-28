@@ -83,8 +83,7 @@ function consentPage(
   const clientSite = client.id.startsWith('https:') ? '<dt>客户端登记网站</dt><dd>' + escape(new URL(client.id).hostname) + '</dd>' : '';
   const passwordInput = requireMaster ? '<label for="master">主口令</label><input id="master" name="master" type="password" autocomplete="current-password" maxlength="100">' : '';
   const sendPermission = sendScope && parts(scope).includes(sendScope)
-    ? '<label class="check"><input type="checkbox" name="allow_send" value="yes"'
-      + (sendScope === 'wechat:send' ? ' checked' : '') + '>允许此客户端按会话白名单的权限发送微信消息</label>' : '';
+    ? '<label class="check"><input type="checkbox" name="allow_send" value="yes">允许此客户端按会话白名单的权限发送微信消息</label>' : '';
   const feedback = message ? '<p class="feedback" role="alert">' + escape(message) + '</p>' : '';
   res.status(status).type('html').send([
     '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">',
