@@ -46,7 +46,7 @@ export function createHub(config: HubConfig, auth: AuthConfig, now = Date.now, e
   if (config.wechat) {
     const native = config.wechat;
     const sendScope = 'wechat:send';
-    const primary = { ...makeResource('wechat', '微信小号', ['wechat:read', sendScope]), wechat: { sendScope } };
+    const primary = { ...makeResource('wechat', '微信小号', ['wechat:read', sendScope]), issuerPath: '/oauth/wechat', wechat: { sendScope } };
     addWechat(new Wechat(native, state, auth.tokenSecret, now, primary, wechatAccounts?.primary, wechatLogin, eventPost));
     for (const { accountId, tokenFile, remote } of native.management?.additionalAccounts ?? []) {
       const account = wechatAccounts!.entries.get(accountId)!;

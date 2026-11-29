@@ -82,7 +82,8 @@ async function discover(target, signal) {
   if (service === 'yorozuya') assert.ok(scopes.includes(nativeWorkbench ? 'workbench' : 'yorozuya:workbench'), '万事屋 V2 OAuth 缺少工作台权限');
   const expectedIssuer = sentinel ? sentinelIssuer : nativeWorkbench ? target.origin + workbenchIssuerPath : target.origin;
   const issuer = Array.isArray(document.authorization_servers) && document.authorization_servers.find(url =>
-    url === expectedIssuer || service === 'zuoyebang' && url === expectedIssuer + '/');
+    url === expectedIssuer || service === 'zuoyebang' && url === expectedIssuer + '/'
+    || service === 'wechat' && url === expectedIssuer + '/oauth/wechat');
   assert.ok(issuer, 'OAuth 签发方与此入口的配置不符');
   const issuerUrl = new URL(issuer);
   const issuerMetadata = issuerUrl.origin + '/.well-known/oauth-authorization-server' + issuerUrl.pathname.replace(/\/$/, '');
@@ -91,6 +92,9 @@ async function discover(target, signal) {
   const metadata = await metadataResponse.json();
   assert.equal(metadata.issuer, issuer, 'OAuth 签发方不符');
   assert.ok(metadata.code_challenge_methods_supported?.includes('S256'), 'OAuth 未提供 S256 PKCE');
+  if (service === 'wechat' && issuerUrl.pathname === '/oauth/wechat') {
+    assert.deepEqual(metadata.scopes_supported, scopes, '微信签发方应只发布微信资源的权限');
+  }
   if (service === 'wechat' || service === 'yorozuya') {
     assert.equal(metadata.authorization_response_iss_parameter_supported, true, 'OAuth 回调缺少签发方校验声明');
   }

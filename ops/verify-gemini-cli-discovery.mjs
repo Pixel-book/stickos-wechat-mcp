@@ -31,17 +31,23 @@ try {
   stage = 'discovery';
   const provider = new MCPOAuthProvider();
   const metadata = await provider.discoverOAuthFromMCPServer(endpoint.href);
-  assert.equal(metadata?.issuer, endpoint.origin);
-  assert.equal(metadata?.authorizationUrl, endpoint.origin + '/oauth/authorize');
-  assert.equal(metadata?.registrationUrl, endpoint.origin + '/oauth/register');
-  assert.equal(metadata?.tokenUrl, endpoint.origin + '/oauth/token');
+  const issuer = metadata?.issuer;
+  assert.ok(issuer === endpoint.origin || issuer === endpoint.origin + '/oauth/wechat');
+  const endpoints = issuer === endpoint.origin ? issuer + '/oauth' : issuer;
+  assert.equal(metadata.authorizationUrl, endpoints + '/authorize');
+  assert.equal(metadata.registrationUrl, endpoints + '/register');
+  assert.equal(metadata.tokenUrl, endpoints + '/token');
   assert.equal(metadata?.authorizationResponseIssParameterSupported, true);
   assert.equal(provider.buildResourceParam(endpoint.href), endpoint.href);
 
-  const issuerUrl = new URL('/.well-known/oauth-authorization-server', endpoint);
+  const issuerPath = new URL(issuer).pathname.replace(/\/$/, '');
+  const issuerUrl = new URL('/.well-known/oauth-authorization-server' + issuerPath, endpoint);
   const discovery = await fetch(issuerUrl, { redirect: 'error', signal: AbortSignal.timeout(12_000) });
   assert.equal(discovery.status, 200);
-  assert.ok((await discovery.json()).code_challenge_methods_supported?.includes('S256'));
+  const document = await discovery.json();
+  assert.equal(document.issuer, issuer);
+  assert.ok(document.code_challenge_methods_supported?.includes('S256'));
+  if (issuerPath) assert.deepEqual(document.scopes_supported, ['wechat:read', 'wechat:send', 'offline_access']);
   Object.assign(report, { status: 'discovered', issuer: metadata.issuer, registration: true, pkce: 'S256', issuerCallback: true });
 } catch (error) {
   const dnsBlocked = stage === 'discovery' && report.benchmarkDnsAddresses > 0 && error?.name === 'OAuthSecurityError';

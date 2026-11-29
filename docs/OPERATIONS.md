@@ -28,6 +28,8 @@
 | `/wechat/manage` | 展示验证器登录入口 |
 | 匿名访问 `/wechat/manage/qr` | `401` |
 
+同一个网关部署微信和其他 MCP 时，微信资源发现指向 `/oauth/wechat`。先按 Cloudflare 示例放行微信签发方的两种元数据路径和四个 OAuth 端点，再更新网关。已有根签发方的授权继续用于各自的资源。单独部署微信的网关在资源发现中仍发布根签发方。 [OAuth 发现标准](https://datatracker.ietf.org/doc/html/rfc8414#section-3) · [Gemini 发现路径](https://developers.google.com/connected-apps/mcp/oauth#how_gemini_mcp_fetches_the_configuration_json)
+
 在支持自定义 MCP 的客户端中填公网 MCP URL，走 OAuth 和验证器授权。客户端有写入或操作确认时遵守其流程。Gemini CLI 可用远程 HTTP 条目，以下片段使用对应部署的实际地址。
 
 ```json

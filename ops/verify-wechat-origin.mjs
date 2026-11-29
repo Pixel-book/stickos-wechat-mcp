@@ -101,8 +101,17 @@ try {
   assert.doesNotMatch(downloadGateHtml, /确认下载<\/button>/);
   assert.equal((await fetch(downloadUrl, { method: 'POST', headers: { Origin: origin }, body: new URLSearchParams() })).status, 401);
 
+  const issuer = origin + '/oauth/wechat';
+  const discovery = await fetch(origin + '/.well-known/oauth-authorization-server/oauth/wechat');
+  assert.equal(discovery.status, 200);
+  const metadata = await discovery.json();
+  assert.equal(metadata.issuer, issuer);
+  assert.deepEqual(metadata.scopes_supported, ['wechat:read', 'wechat:send', 'offline_access']);
+  assert.equal(metadata.registration_endpoint, issuer + '/register');
+  assert.equal(metadata.authorization_endpoint, issuer + '/authorize');
+  assert.equal(metadata.token_endpoint, issuer + '/token');
   const redirectUri = origin + '/verify-return';
-  const registered = await fetch(origin + '/oauth/register', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+  const registered = await fetch(metadata.registration_endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ client_name: 'Isolated read-only release verification', redirect_uris: [redirectUri] }) });
   assert.equal(registered.status, 201);
   const { client_id } = await registered.json();
@@ -110,18 +119,19 @@ try {
   const state = newToken();
   const query = new URLSearchParams({ client_id, redirect_uri: redirectUri, response_type: 'code', code_challenge_method: 'S256',
     code_challenge: pkceChallenge(verifier), resource, scope: 'wechat:read', state });
-  const form = await fetch(origin + '/oauth/authorize?' + query);
+  const form = await fetch(metadata.authorization_endpoint + '?' + query);
   assert.equal(form.status, 200);
   const cookie = form.headers.get('set-cookie')?.split(';')[0];
   const id = /name="interaction" value="([^"]+)"/.exec(await form.text())?.[1];
   assert.ok(id && cookie);
-  const approval = await fetch(origin + '/oauth/authorize', { method: 'POST', redirect: 'manual',
+  const approval = await fetch(metadata.authorization_endpoint, { method: 'POST', redirect: 'manual',
     headers: { Origin: origin, Cookie: cookie }, body: new URLSearchParams({ interaction: id,
       credential: totpAtStep(secret, Math.floor(Date.now() / 30000)), factor: 'totp', action: 'approve' }) });
   assert.equal(approval.status, 303);
   const redirect = new URL(approval.headers.get('location'));
   assert.equal(redirect.searchParams.get('state'), state);
-  const obtained = await fetch(origin + '/oauth/token', { method: 'POST', body: new URLSearchParams({
+  assert.equal(redirect.searchParams.get('iss'), issuer);
+  const obtained = await fetch(metadata.token_endpoint, { method: 'POST', body: new URLSearchParams({
     grant_type: 'authorization_code', code: redirect.searchParams.get('code'), code_verifier: verifier,
     resource, redirect_uri: redirectUri, client_id }) });
   assert.equal(obtained.status, 200);

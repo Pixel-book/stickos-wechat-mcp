@@ -7,12 +7,13 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-test('Gemini CLI setup verifies the loopback callback before saving and checking a read-only grant', { timeout: 10_000 }, async () => {
+for (const issuerPath of ['', '/oauth/wechat']) test(`Gemini CLI setup verifies the loopback callback with the ${issuerPath || 'root'} issuer`, { timeout: 10_000 }, async () => {
   const parent = await realpath(tmpdir());
   const profile = await mkdtemp(join(parent, 'stickos-gemini-connect-fixture-'));
   assert.equal(dirname(await realpath(profile)), parent);
-  const issuer = 'https://mcp.example.test';
-  const resource = issuer + '/wechat/mcp';
+  const origin = 'https://mcp.example.test';
+  const issuer = origin + issuerPath;
+  const resource = origin + '/wechat/mcp';
   const fixturePath = join(profile, 'fixture.mjs');
   let child;
   try {
@@ -24,6 +25,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 const profile = process.env.STICKOS_GEMINI_TEST_PROFILE;
 const issuer = ${JSON.stringify(issuer)};
+const oauthBase = ${JSON.stringify(origin + (issuerPath || '/oauth'))};
 const resource = ${JSON.stringify(resource)};
 const expectedScope = 'offline_access wechat:read';
 const schedule = globalThis.setTimeout;
@@ -48,8 +50,8 @@ globalThis.clearTimeout = timer => {
 export class MCPOAuthProvider {
   async discoverOAuthFromMCPServer(url) {
     assert.equal(url, resource);
-    return { issuer, authorizationUrl: issuer + '/oauth/authorize', registrationUrl: issuer + '/oauth/register',
-      tokenUrl: issuer + '/oauth/token', authorizationResponseIssParameterSupported: true };
+    return { issuer, authorizationUrl: oauthBase + '/authorize', registrationUrl: oauthBase + '/register',
+      tokenUrl: oauthBase + '/token', authorizationResponseIssParameterSupported: true };
   }
   async registerClient(_url, { redirectUri, scopes }) {
     assert.match(redirectUri, /^http:\\/\\/127\\.0\\.0\\.1:\\d+\\/oauth\\/callback$/);
@@ -112,7 +114,8 @@ export async function exchangeCodeForToken(_flow, code, verifier) {
     assert.equal((await fetch(start.setupUrl, { redirect: 'manual' })).status, 303);
     assert.equal(await readFile(join(profile, 'timers'), 'utf8'), 'start 900000\nclear 900000\nstart 720000\n');
     const authorization = new URL(opening.headers.get('location'));
-    assert.equal(authorization.origin, issuer);
+    assert.equal(authorization.origin, origin);
+    assert.equal(authorization.pathname, (issuerPath || '/oauth') + '/authorize');
     const callback = new URL(authorization.searchParams.get('redirect_uri'));
     assert.equal(callback.hostname, '127.0.0.1');
     callback.search = new URLSearchParams({ state: 'wrong-state', iss: issuer, code: 'a'.repeat(40) });

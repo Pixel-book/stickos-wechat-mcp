@@ -252,8 +252,8 @@ const resourceInfo = {
 };
 const form = { 'Content-Type': 'application/x-www-form-urlencoded' };
 
-function register(f, overrides = {}) {
-  return f.fetchPath('/oauth/register', {
+function register(f, overrides = {}, oauthBase = '/oauth') {
+  return f.fetchPath(oauthBase + '/register', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ client_name: '测试客户端 <测试>', redirect_uris: [redirectUri], ...overrides }),
   });
@@ -261,17 +261,17 @@ function register(f, overrides = {}) {
 
 async function begin(f, options = {}) {
   const {
-    service = 'wechat', client = await (await register(f)).json(), verifier = newToken(),
+    service = 'wechat', oauthBase = '/oauth', client = await (await register(f, {}, oauthBase)).json(), verifier = newToken(),
     reply = redirectUri, method = 'S256', scope = resourceInfo[service],
   } = options;
   const resource = f.url('/' + service + '/mcp');
   const query = new URLSearchParams({ client_id: client.client_id, redirect_uri: reply,
     response_type: 'code', code_challenge_method: method, code_challenge: pkceChallenge(verifier),
     resource, scope, state: 'synthetic-state' });
-  const response = await f.fetchPath('/oauth/authorize?' + query);
+  const response = await f.fetchPath(oauthBase + '/authorize?' + query);
   const html = await response.text();
   return {
-    client, verifier, resource, reply, response, html,
+    client, verifier, resource, reply, response, html, oauthBase,
     interaction: /name="interaction" value="([^"]+)"/.exec(html)?.[1],
     cookie: response.headers.get('set-cookie')?.split(';')[0],
   };
@@ -281,14 +281,14 @@ function authorize(f, flow, code = f.totp(), options = {}) {
   const { factor = 'totp', cookie = flow.cookie, allowSend = true, origin = f.url('') } = options;
   const fields = { interaction: flow.interaction, factor, credential: code, action: 'approve' };
   if (allowSend) fields.allow_send = 'yes';
-  return f.fetchPath('/oauth/authorize', {
+  return f.fetchPath(flow.oauthBase + '/authorize', {
     method: 'POST', headers: { ...form, Origin: origin, ...(cookie ? { Cookie: cookie } : {}) }, redirect: 'manual',
     body: new URLSearchParams(fields),
   });
 }
 
 function redeem(f, flow, code, overrides = {}) {
-  return f.fetchPath('/oauth/token', {
+  return f.fetchPath(flow.oauthBase + '/token', {
     method: 'POST', headers: form,
     body: new URLSearchParams({ grant_type: 'authorization_code', client_id: flow.client.client_id,
       code, code_verifier: flow.verifier, resource: flow.resource, redirect_uri: flow.reply, ...overrides }),
@@ -394,7 +394,7 @@ test('all resources challenge without a bearer and publish exact resource metada
     assert.match(challenge, /^Bearer resource_metadata="/);
     const document = await (await fetch(/resource_metadata="([^"]+)"/.exec(challenge)[1])).json();
     assert.equal(document.resource, f.url(path));
-    assert.deepEqual(document.authorization_servers, [f.url('')]);
+    assert.deepEqual(document.authorization_servers, [f.url(service === 'wechat' ? '/oauth/wechat' : '')]);
   }
   const as = await (await f.fetchPath('/.well-known/oauth-authorization-server')).json();
   assert.deepEqual(as.code_challenge_methods_supported, ['S256']);
@@ -471,6 +471,68 @@ test('Google-shaped confidential OAuth keeps the WeChat resource separate from q
   const wechat = await mcp(t, flow.resource, tokens.access_token);
   assert.ok((await wechat.listTools()).tools.some(tool => tool.name === 'wechat_get_messages'));
   assert.equal((await f.fetchPath('/zuoyebang/mcp', { headers: { Authorization: 'Bearer ' + tokens.access_token } })).status, 401);
+});
+
+test('WeChat discovery publishes one resource issuer and binds codes and token rotation to it', async (t) => {
+  const f = await fixture(t);
+  const oauthBase = '/oauth/wechat';
+  const issuer = f.url(oauthBase);
+  const read = async path => (await f.fetchPath(path)).json();
+  const metadataSuffix = '/.well-known/oauth-authorization-server';
+  const discovery = await read(metadataSuffix + oauthBase);
+  assert.deepEqual(await read(oauthBase + metadataSuffix), discovery);
+  assert.equal(discovery.issuer, issuer);
+  assert.equal(discovery.authorization_endpoint, issuer + '/authorize');
+  assert.equal(discovery.registration_endpoint, issuer + '/register');
+  assert.equal(discovery.token_endpoint, issuer + '/token');
+  assert.deepEqual(discovery.scopes_supported, ['wechat:read', 'wechat:send', 'offline_access']);
+  assert.ok((await read(metadataSuffix)).scopes_supported.includes('zuoyebang:search'));
+
+  const reply = 'https://oauth-redirect.googleusercontent.com/r/stickos-scoped-fixture';
+  const registration = await register(f, { redirect_uris: [reply], token_endpoint_auth_method: 'client_secret_post' }, oauthBase);
+  assert.equal(registration.status, 201);
+  const client = await registration.json();
+  const options = { oauthBase, client, reply };
+  const wrongScope = await begin(f, { ...options, scope: 'zuoyebang:search offline_access' });
+  assert.equal(wrongScope.response.status, 400);
+  assert.equal(JSON.parse(wrongScope.html).error, 'invalid_scope');
+  const wrongResource = await begin(f, { ...options, service: 'zuoyebang', scope: 'wechat:read' });
+  assert.equal(wrongResource.response.status, 400);
+  assert.equal(JSON.parse(wrongResource.html).error, 'invalid_target');
+
+  const flow = await begin(f, { ...options, scope: discovery.scopes_supported.join(' ') });
+  assert.equal(flow.response.status, 200);
+  assert.match(flow.response.headers.get('set-cookie'), /Path=\/oauth\/wechat\/authorize/);
+  assert.ok(flow.html.includes('<form action="/oauth/wechat/authorize"'));
+  assert.equal((await authorize(f, { ...flow, oauthBase: '/oauth' })).status, 403);
+  const confirmed = await authorize(f, flow, f.totp(), { allowSend: false });
+  assert.equal(confirmed.status, 303);
+  const callback = new URL(confirmed.headers.get('location'));
+  assert.equal(callback.searchParams.get('iss'), issuer);
+  assert.equal(callback.searchParams.get('state'), 'synthetic-state');
+  const code = callback.searchParams.get('code');
+  const credentials = { client_secret: client.client_secret };
+  assert.equal((await redeem(f, { ...flow, oauthBase: '/oauth' }, code, credentials)).status, 400);
+  const redeemed = await redeem(f, flow, code, credentials);
+  assert.equal(redeemed.status, 200);
+  const tokens = await redeemed.json();
+  assert.equal(tokens.scope, 'wechat:read offline_access');
+  const wechat = await mcp(t, flow.resource, tokens.access_token);
+  assert.ok((await wechat.listTools()).tools.some(tool => tool.name === 'wechat_get_messages' && tool.annotations?.readOnlyHint));
+  assert.equal((await f.fetchPath('/zuoyebang/mcp', { headers: { Authorization: 'Bearer ' + tokens.access_token } })).status, 401);
+
+  const refresh = (base, token) => f.fetchPath(base + '/token', { method: 'POST', headers: form,
+    body: new URLSearchParams({ grant_type: 'refresh_token', client_id: client.client_id, refresh_token: token, ...credentials }) });
+  assert.equal((await refresh('/oauth', tokens.refresh_token)).status, 400);
+  const rotation = await refresh(oauthBase, tokens.refresh_token);
+  assert.equal(rotation.status, 200);
+  const rotated = await rotation.json();
+  assert.notEqual(rotated.refresh_token, tokens.refresh_token);
+  assert.equal(rotated.scope, tokens.scope);
+  const revoke = await f.fetchPath(oauthBase + '/revoke', { method: 'POST', headers: form,
+    body: new URLSearchParams({ token: rotated.refresh_token, client_id: client.client_id, ...credentials }) });
+  assert.equal(revoke.status, 200);
+  assert.equal((await refresh(oauthBase, rotated.refresh_token)).status, 400);
 });
 
 test('five failures lock the IP for fifteen minutes, and factors are one-use', async (t) => {

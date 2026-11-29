@@ -25,8 +25,11 @@ export interface Resource {
   url: string;
   requiredScope: string;
   scopes: string[];
+  issuerPath?: string;
   wechat?: { sendScope?: string };
 }
+
+type Issuer = { path: string; url: string; resource?: Resource };
 
 export interface Principal {
   grantId: string;
@@ -39,6 +42,7 @@ type Form = Record<string, unknown>;
 const field = (form: Form, name: string) => typeof form[name] === 'string' ? form[name] : undefined;
 const parts = (scope: string) => scope.trim().split(/\s+/).filter(Boolean);
 const oauthError = (res: Response, code: string, status = 400) => res.status(status).json({ error: code });
+const authorizationKey = (value: string, issuer: Issuer) => sha256(issuer.path ? issuer.url + '\0' + value : value);
 const escape = (text: string) => text.replace(/[&<>"']/g, (char) => {
   const entities: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
   return entities[char]!;
@@ -69,7 +73,7 @@ function browserId(req: Request): string | undefined {
 
 function consentPage(
   res: Response, id: string, request: Interaction, client: OAuthClient, resource: Resource,
-  requireMaster: boolean, status = 200, message = '',
+  path: string, requireMaster: boolean, status = 200, message = '',
 ) {
   const { redirectUri, scope } = request;
   const callback = new URL(redirectUri);
@@ -97,7 +101,7 @@ function consentPage(
     '<dt>客户端</dt><dd>', escape(client.metadata.client_name ?? '未命名客户端'), '</dd>', clientSite,
     '<dt>服务</dt><dd>', escape(resource.label), '</dd>',
     '<dt>回调地址</dt><dd>', escape(redirectUri), '</dd><dt>请求权限</dt><dd>', escape(permissions.join('、')), '</dd></dl>',
-    loopback, feedback, '<form action="/oauth/authorize" method="post">',
+    loopback, feedback, '<form action="', escape(path), '" method="post">',
     '<input type="hidden" name="interaction" value="', id, '">',
     '<label for="factor">验证方式</label><select id="factor" name="factor"><option value="totp">6 位动态验证码</option>',
     '<option value="recovery">一次性恢复码</option></select>',
@@ -145,6 +149,8 @@ export class OAuth {
   private readonly key: Uint8Array;
   private readonly clients: OAuthClients;
   private readonly byUrl: Map<string, Resource>;
+  private readonly rootIssuer: Issuer;
+  private readonly resourceIssuers = new Map<string, Issuer>();
   readonly router = Router({ caseSensitive: true, strict: true });
 
   constructor(private readonly hub: HubConfig, private readonly auth: AuthConfig, private readonly state: State,
@@ -152,13 +158,25 @@ export class OAuth {
     this.key = Buffer.from(auth.tokenSecret, 'base64url');
     this.clients = new OAuthClients(state, now);
     this.byUrl = new Map(resources.map((item) => [item.url, item]));
-    this.routes();
+    this.rootIssuer = { path: '', url: hub.publicOrigin };
+    this.issuerRoutes(this.rootIssuer);
+    for (const resource of resources) {
+      if (!resource.issuerPath) continue;
+      const issuer = { path: resource.issuerPath, url: hub.publicOrigin + resource.issuerPath, resource };
+      this.resourceIssuers.set(resource.url, issuer);
+      this.issuerRoutes(issuer);
+    }
+    this.router.get(resourceMetadataBase, (_req, res) => res.json(this.resourceMetadata()));
+    for (const resource of resources) {
+      this.router.get(resourceMetadataBase + resource.path, (_req, res) => res.json(this.resourceMetadata(resource)));
+    }
   }
 
   resourceMetadata(resource?: Resource) {
+    const issuer = resource && this.resources.length > 1 ? this.resourceIssuers.get(resource.url) : undefined;
     return {
       resource: resource?.url ?? this.hub.publicOrigin + '/',
-      authorization_servers: [this.hub.publicOrigin],
+      authorization_servers: [issuer?.url ?? this.rootIssuer.url],
       bearer_methods_supported: ['header'],
       scopes_supported: resource?.scopes ?? [...new Set(this.resources.flatMap((item) => item.scopes))],
       ...(resource ? { resource_name: resource.label } : {}),
@@ -181,15 +199,19 @@ export class OAuth {
     return createHmac('sha256', this.key).update('auth-ip\0' + ip).digest('hex');
   }
 
-  private routes() {
-    this.router.get(oauthMetadataPath, (_req, res) => {
-      const issuer = this.hub.publicOrigin;
+  private issuerRoutes(issuer: Issuer) {
+    const endpoints = issuer.path || '/oauth';
+    const endpointUrl = this.hub.publicOrigin + endpoints;
+    const authorizePath = endpoints + '/authorize';
+    // Gemini also reads the discovery document with the well-known suffix after the issuer path.
+    const metadataPaths = issuer.path ? [oauthMetadataPath + issuer.path, issuer.path + oauthMetadataPath] : oauthMetadataPath;
+    this.router.get(metadataPaths, (_req, res) => {
       res.json({
-        issuer,
-        authorization_endpoint: issuer + '/oauth/authorize',
-        token_endpoint: issuer + '/oauth/token',
-        registration_endpoint: issuer + '/oauth/register',
-        revocation_endpoint: issuer + '/oauth/revoke',
+        issuer: issuer.url,
+        authorization_endpoint: endpointUrl + '/authorize',
+        token_endpoint: endpointUrl + '/token',
+        registration_endpoint: endpointUrl + '/register',
+        revocation_endpoint: endpointUrl + '/revoke',
         response_types_supported: ['code'],
         response_modes_supported: ['query'],
         grant_types_supported: ['authorization_code', 'refresh_token'],
@@ -198,16 +220,11 @@ export class OAuth {
         code_challenge_methods_supported: ['S256'],
         authorization_response_iss_parameter_supported: true,
         client_id_metadata_document_supported: true,
-        scopes_supported: [...new Set(this.resources.flatMap((item) => item.scopes))],
+        scopes_supported: issuer.resource?.scopes ?? [...new Set(this.resources.flatMap((item) => item.scopes))],
       });
     });
 
-    this.router.get(resourceMetadataBase, (_req, res) => res.json(this.resourceMetadata()));
-    for (const resource of this.resources) {
-      this.router.get(resourceMetadataBase + resource.path, (_req, res) => res.json(this.resourceMetadata(resource)));
-    }
-
-    this.router.post('/oauth/register', json({ limit: '32kb' }), (req, res) => {
+    this.router.post(endpoints + '/register', json({ limit: '32kb' }), (req, res) => {
       res.set('Cache-Control', 'no-store');
       const now = this.now();
       if (!this.state.allowRequest('register:' + this.network(req), 20, fifteenMinutes, now)
@@ -217,20 +234,21 @@ export class OAuth {
     });
 
     const form = urlencoded({ extended: false, limit: '12kb', parameterLimit: 20 });
-    this.router.get('/oauth/authorize', (req, res) => this.startAuthorization(req, res));
-    this.router.post('/oauth/authorize', form, (req, res) => this.confirmAuthorization(req, res));
-    this.router.post('/oauth/token', form, (req, res) => this.token(req, res));
-    this.router.post('/oauth/revoke', form, (req, res) => this.revoke(req, res));
+    this.router.get(authorizePath, (req, res) => this.startAuthorization(req, res, issuer));
+    this.router.post(authorizePath, form, (req, res) => this.confirmAuthorization(req, res, issuer));
+    this.router.post(endpoints + '/token', form, (req, res) => this.token(req, res, issuer));
+    this.router.post(endpoints + '/revoke', form, (req, res) => this.revoke(req, res, issuer));
   }
 
-  private requestedResource(url: string | undefined, requestedScopes: string[]): Resource | undefined {
+  private requestedResource(url: string | undefined, requestedScopes: string[], issuer: Issuer): Resource | undefined {
+    if (issuer.resource) return url === undefined || url === issuer.resource.url ? issuer.resource : undefined;
     if (url !== undefined) return this.byUrl.get(url);
     // Older clients can omit resource when their requested scopes select a single MCP.
     const matching = this.resources.filter((resource) => requestedScopes.every((scope) => resource.scopes.includes(scope)));
     return matching.length === 1 ? matching[0] : undefined;
   }
 
-  private async startAuthorization(req: Request, res: Response) {
+  private async startAuthorization(req: Request, res: Response, issuer: Issuer) {
     consentHeaders(res);
     const query = req.query;
     if (duplicateFields(query, ['client_id', 'redirect_uri', 'response_type', 'response_mode', 'code_challenge_method', 'code_challenge', 'resource', 'scope', 'state'])) {
@@ -251,7 +269,7 @@ export class OAuth {
     const client = await this.clients.get(id);
     if (!client || !validateRedirect(client, redirectUri)) return oauthError(res, 'invalid_client_or_redirect_uri');
     const requested = [...new Set(parts(field(query, 'scope') ?? ''))];
-    const resource = this.requestedResource(field(query, 'resource'), requested);
+    const resource = this.requestedResource(field(query, 'resource'), requested, issuer);
     if (!resource) return oauthError(res, 'invalid_target');
     const scopes = requested.length ? requested : [resource.requiredScope];
     if (!scopes.includes(resource.requiredScope) || scopes.some((scope) => !resource.scopes.includes(scope))) {
@@ -264,12 +282,12 @@ export class OAuth {
       browserHash: sha256(browser), expires: this.now() + 10 * 60_000,
     };
     res.cookie(browserCookie, browser, { httpOnly: true, sameSite: 'lax', secure: this.hub.publicOrigin.startsWith('https:'),
-      maxAge: 10 * 60_000, path: '/oauth/authorize' });
-    this.state.storeInteraction(sha256(interactionId), interaction);
-    return consentPage(res, interactionId, interaction, client, resource, this.auth.requireMasterPassword);
+      maxAge: 10 * 60_000, path: req.path });
+    this.state.storeInteraction(authorizationKey(interactionId, issuer), interaction);
+    return consentPage(res, interactionId, interaction, client, resource, req.path, this.auth.requireMasterPassword);
   }
 
-  private async confirmAuthorization(req: Request, res: Response) {
+  private async confirmAuthorization(req: Request, res: Response, issuer: Issuer) {
     consentHeaders(res);
     if (req.headers.origin && req.headers.origin !== this.hub.publicOrigin) return oauthError(res, 'invalid_origin', 403);
     const form = req.body ?? {};
@@ -280,7 +298,7 @@ export class OAuth {
       || duplicateFields(form, ['interaction', 'action', 'factor', 'credential', 'master', 'allow_send'])) {
       return oauthError(res, 'invalid_request');
     }
-    const interactionId = sha256(id);
+    const interactionId = authorizationKey(id, issuer);
     const interaction = this.state.getInteraction(interactionId, this.now());
     if (!interaction || !matchesSecret(sha256(browser), interaction.browserHash)) return oauthError(res, 'invalid_request', 403);
     const client = await this.clients.get(interaction.clientId);
@@ -292,14 +310,14 @@ export class OAuth {
         this.state.removeInteraction(interactionId);
         return true;
       })) return oauthError(res, 'invalid_request');
-      return callback(interaction, this.hub.publicOrigin, { error: 'access_denied' }, res);
+      return callback(interaction, issuer.url, { error: 'access_denied' }, res);
     }
     const network = this.network(req);
     const lockedUntil = this.state.lockedUntil(network);
     const retry = (until: number) => {
       const remaining = Math.max(1, Math.ceil((until - this.now()) / 1000));
       res.set('Retry-After', String(remaining));
-      return consentPage(res, id, interaction, client, resource, this.auth.requireMasterPassword, 429, '失败次数过多，请稍后再试。');
+      return consentPage(res, id, interaction, client, resource, req.path, this.auth.requireMasterPassword, 429, '失败次数过多，请稍后再试。');
     };
     if (lockedUntil > this.now()) return retry(lockedUntil);
 
@@ -324,15 +342,15 @@ export class OAuth {
       const sendScope = resource.wechat?.sendScope;
       authorization.scope = parts(authorization.scope).filter((scope) => resource.scopes.includes(scope)
         && (scope !== sendScope || field(form, 'allow_send') === 'yes')).join(' ');
-      this.state.storeCode(sha256(authorizationCode), authorization, now + 120_000);
+      this.state.storeCode(authorizationKey(authorizationCode, issuer), authorization, now + 120_000);
       return { authorizationCode };
     });
     if (result.expired) return oauthError(res, 'invalid_request');
     if (result.locked) return retry(result.locked);
     if (!result.authorizationCode) {
-      return consentPage(res, id, interaction, client, resource, this.auth.requireMasterPassword, 401, '验证码错误、已失效或已使用。');
+      return consentPage(res, id, interaction, client, resource, req.path, this.auth.requireMasterPassword, 401, '验证码错误、已失效或已使用。');
     }
-    return callback(interaction, this.hub.publicOrigin, { code: result.authorizationCode }, res);
+    return callback(interaction, issuer.url, { code: result.authorizationCode }, res);
   }
 
   private useRecovery(code: string) {
@@ -348,7 +366,7 @@ export class OAuth {
     if (client && checkClientSecret(client, credentials!.method, credentials!.secret)) return client;
   }
 
-  private async token(req: Request, res: Response) {
+  private async token(req: Request, res: Response, issuer: Issuer) {
     res.set({ 'Cache-Control': 'no-store', Pragma: 'no-cache' });
     const form = req.body ?? {};
     if (duplicateFields(form, ['grant_type', 'code', 'redirect_uri', 'code_verifier', 'resource', 'refresh_token', 'scope'])) {
@@ -372,7 +390,7 @@ export class OAuth {
       refreshAudit.outcome = 'unsupported_grant';
     }
     const resource = field(form, 'resource');
-    if (resource !== undefined && !this.byUrl.has(resource)) {
+    if (resource !== undefined && (!this.byUrl.has(resource) || issuer.resource && resource !== issuer.resource.url)) {
       refreshAudit.outcome = 'invalid_target';
       return oauthError(res, 'invalid_target');
     }
@@ -380,7 +398,7 @@ export class OAuth {
       const code = field(form, 'code');
       const verifier = field(form, 'code_verifier');
       if (!code || !tokenIdPattern.test(code) || !verifier || !verifierPattern.test(verifier)) return oauthError(res, 'invalid_grant');
-      const codeHash = sha256(code);
+      const codeHash = authorizationKey(code, issuer);
       const rotationId = client.metadata.grant_types.includes('refresh_token') ? newToken() : undefined;
       const grant = this.state.transaction(() => {
         const now = this.now();
@@ -397,12 +415,12 @@ export class OAuth {
         if (rotationId) this.state.storeRefresh(rotationId, grant.id);
         return grant;
       });
-      return grant ? res.json(await this.issue(grant, rotationId)) : oauthError(res, 'invalid_grant');
+      return grant ? res.json(await this.issue(grant, rotationId, issuer)) : oauthError(res, 'invalid_grant');
     }
     if (type === 'refresh_token' && client.metadata.grant_types.includes(type)) {
       refreshAudit.outcome = 'invalid_token';
       const oldToken = field(form, 'refresh_token');
-      const present = oldToken && await this.verifyJwt(oldToken, 'refresh+jwt', resource);
+      const present = oldToken && await this.verifyJwt(oldToken, 'refresh+jwt', resource ?? issuer.resource?.url, issuer.url);
       if (!present || present.clientId !== client.id) return oauthError(res, 'invalid_grant');
       refreshAudit.resource = this.byUrl.get(present.resource)?.name;
       refreshAudit.outcome = 'inactive_grant';
@@ -433,19 +451,19 @@ export class OAuth {
         return { ...original, scope: scope.join(' ') };
       });
       if (!grant) return oauthError(res, 'invalid_grant');
-      const tokens = await this.issue(grant, newId);
+      const tokens = await this.issue(grant, newId, issuer);
       refreshAudit.outcome = 'rotated';
       return res.json(tokens);
     }
     return oauthError(res, 'unsupported_grant_type');
   }
 
-  private async issue(grant: Grant, refreshId: string | undefined) {
+  private async issue(grant: Grant, refreshId: string | undefined, issuer: Issuer) {
     const now = Math.floor(this.now() / 1000);
     const expires = Math.floor(grant.expires / 1000);
     const accessExpires = Math.min(now + accessLifetime, expires);
     const sign = (type: string, id: string, exp: number) => new SignJWT({ client_id: grant.clientId, sid: grant.id, scope: grant.scope })
-      .setProtectedHeader({ alg: 'HS256', typ: type }).setIssuer(this.hub.publicOrigin).setSubject('owner')
+      .setProtectedHeader({ alg: 'HS256', typ: type }).setIssuer(issuer.url).setSubject('owner')
       .setAudience(grant.resource).setJti(id).setIssuedAt(now).setExpirationTime(exp).sign(this.key);
     const [accessToken, refreshToken] = await Promise.all([
       sign('at+jwt', newToken(), accessExpires),
@@ -455,11 +473,11 @@ export class OAuth {
       access_token: accessToken, ...(refreshToken ? { refresh_token: refreshToken } : {}) };
   }
 
-  private async verifyJwt(token: string, type: string, audience?: string) {
+  private async verifyJwt(token: string, type: string, audience?: string, issuer: string | string[] = this.rootIssuer.url) {
     if (token.length > 8192) return;
     try {
       const { payload } = await jwtVerify(token, this.key, {
-        algorithms: ['HS256'], typ: type, issuer: this.hub.publicOrigin, subject: 'owner',
+        algorithms: ['HS256'], typ: type, issuer, subject: 'owner',
         audience, currentDate: new Date(this.now()), requiredClaims: ['iat', 'exp', 'aud', 'jti', 'sid', 'scope', 'client_id'],
       });
       if (typeof payload.aud !== 'string' || !this.byUrl.has(payload.aud) || typeof payload.sid !== 'string'
@@ -473,7 +491,9 @@ export class OAuth {
   }
 
   async access(token: string, resource: Resource): Promise<Principal | undefined> {
-    const present = await this.verifyJwt(token, 'at+jwt', resource.url);
+    const scopedIssuer = this.resourceIssuers.get(resource.url);
+    const issuer = scopedIssuer ? [this.rootIssuer.url, scopedIssuer.url] : this.rootIssuer.url;
+    const present = await this.verifyJwt(token, 'at+jwt', resource.url, issuer);
     const grant = present && this.state.getGrant(present.id);
     if (!present || !grant || grant.revoked !== null || grant.expires <= this.now() || grant.clientId !== present.clientId
       || grant.resource !== resource.url || present.scopes.some((scope) => !parts(grant.scope).includes(scope))) return;
@@ -481,13 +501,15 @@ export class OAuth {
       expires: present.expires };
   }
 
-  private async revoke(req: Request, res: Response) {
+  private async revoke(req: Request, res: Response, issuer: Issuer) {
     res.set('Cache-Control', 'no-store');
     const client = await this.authenticateClient(req);
     if (!client) return oauthError(res, 'invalid_client', 401);
     const token = field(req.body ?? {}, 'token');
     if (!token) return oauthError(res, 'invalid_request');
-    const present = await this.verifyJwt(token, 'refresh+jwt') ?? await this.verifyJwt(token, 'at+jwt');
+    const audience = issuer.resource?.url;
+    const present = await this.verifyJwt(token, 'refresh+jwt', audience, issuer.url)
+      ?? await this.verifyJwt(token, 'at+jwt', audience, issuer.url);
     if (present?.clientId === client.id) this.state.revokeGrant(present.id, this.now());
     return res.sendStatus(200);
   }

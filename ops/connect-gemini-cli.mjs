@@ -60,7 +60,7 @@ try {
     && !endpoint.search && !endpoint.hash
     && /^\/wechat(?:\/accounts\/[A-Za-z0-9_-]{1,128})?\/mcp$/.test(endpoint.pathname));
   const resource = endpoint.href;
-  const issuer = endpoint.origin;
+  const origin = endpoint.origin;
   const existing = await storage.getCredentials(name);
   if (existing) {
     phase = 'verify_existing';
@@ -69,10 +69,12 @@ try {
     phase = 'discovery';
     const provider = new cli.MCPOAuthProvider();
     const metadata = await provider.discoverOAuthFromMCPServer(resource);
-    assert.equal(metadata?.issuer, issuer);
-    assert.equal(metadata?.authorizationUrl, issuer + '/oauth/authorize');
-    assert.equal(metadata?.registrationUrl, issuer + '/oauth/register');
-    assert.equal(metadata?.tokenUrl, issuer + '/oauth/token');
+    const issuer = metadata?.issuer;
+    assert.ok(issuer === origin || endpoint.pathname === '/wechat/mcp' && issuer === origin + '/oauth/wechat');
+    const endpoints = issuer === origin ? issuer + '/oauth' : issuer;
+    assert.equal(metadata.authorizationUrl, endpoints + '/authorize');
+    assert.equal(metadata.registrationUrl, endpoints + '/register');
+    assert.equal(metadata.tokenUrl, endpoints + '/token');
     assert.equal(metadata?.authorizationResponseIssParameterSupported, true);
 
     const pkce = cli.generatePKCEParams();
