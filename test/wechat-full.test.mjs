@@ -2108,6 +2108,58 @@ test('a dated class notice exposes multimodal assets, quoted originals and a bou
   assert.deepEqual(revoked.content.map(part => part.type), ['text']);
 });
 
+test('compact search returns literal Unicode snippets and media references with the original paging and authorization', async (t) => {
+  const f = await fixture(t);
+  const call = await oauth(t, f, 'wechat:read');
+  const keyword = '通知 (A+B)?';
+  const body = '前🎨'.repeat(600) + keyword + '后📄'.repeat(600);
+  const note = f.sample('compact-note', f.group, { body });
+  const picture = f.sample('compact-picture', f.group, { type: 3, body: '<msg>synthetic xml</msg>',
+    media: [{ id: 'compact-picture-asset' }] });
+  const otherRoom = f.sample('compact-other-room', 'different-chat', { body });
+  f.calls.messagePages = new Map([
+    ['', { items: [otherRoom, note, picture], nextCursor: 'compact-older', coverage: { partial: true } }],
+    ['compact-older', { items: [], nextCursor: null }],
+  ]);
+  const input = { chatId: f.group, keyword, limit: 2 };
+  const full = await call.raw('wechat_search_messages', input);
+  const compact = await call.raw('wechat_search_messages', { ...input, compact: true });
+  assert.equal(full.structuredContent.items[0].body, body);
+  assert.equal(full.structuredContent.compact, undefined);
+  const { items: [excerpt, image], nextCursor, coverage, ...fields } = compact.structuredContent;
+  assert.equal(fields.compact, true);
+  assert.equal(fields.returned, 2);
+  assert.equal(nextCursor, full.structuredContent.nextCursor);
+  assert.deepEqual(coverage, { partial: true });
+  assert.equal(excerpt.id, note.id);
+  assert.equal(excerpt.senderId, note.senderId);
+  assert.equal(excerpt.createdAt, note.createdAt);
+  assert.equal(excerpt.content.untrusted, true);
+  assert.equal(Object.hasOwn(excerpt, 'body'), false);
+  assert.ok(excerpt.snippet.includes(keyword));
+  assert.equal([...excerpt.snippet].length, 160);
+  assert.equal(excerpt.snippet.isWellFormed(), true);
+  assert.equal(excerpt.snippetTruncated, true);
+  assert.equal(image.id, picture.id);
+  assert.equal(image.snippet, undefined);
+  assert.deepEqual(image.content.media, { chatId: f.group, messageId: picture.id, assetIds: ['compact-picture-asset'] });
+  assert.deepEqual(JSON.parse(compact.content[0].text), compact.structuredContent);
+  const bytes = result => Buffer.byteLength(JSON.stringify(result));
+  assert.ok(bytes(compact) < bytes(full) / 3);
+  t.diagnostic(`MCP result JSON bytes: full=${bytes(full)} compact=${bytes(compact)}`);
+  assert.equal((await call('wechat_search_messages', { ...input, compact: true, cursor: nextCursor })).nextCursor, null);
+
+  const vault = f.primary.vault;
+  const now = f.now();
+  vault.setPermissions(f.group, { listen: true, retain: true, send: false }, now);
+  assert.equal(vault.saveMessage({ id: note.id, chatId: f.group, createdAt: note.createdAt, type: 1, body }, now, now), true);
+  f.advance(1);
+  const stored = await call('wechat_search_messages', { ...input, source: 'retained', compact: true });
+  assert.equal(stored.compact, true);
+  assert.equal(stored.scope, 'retained_wechat_archive');
+  assert.equal(stored.items[0].snippet, excerpt.snippet);
+});
+
 test('calendar day searches preserve Shanghai midnight, sender scope and date across pages', async (t) => {
   const f = await fixture(t);
   const vault = f.primary.vault;
@@ -2371,8 +2423,11 @@ test('attachment filename search follows native pages and returns only scoped ma
     { assetId: 'asset-' + picked.id, filename: 'Lab Results.PDF', cacheStatus: 'downloadable' },
   ]);
   assert.deepEqual(limits, ['20', '20']);
-  const next = await call('wechat_search_messages', { ...input, cursor: first.nextCursor });
+  const next = await call('wechat_search_messages', { ...input, cursor: first.nextCursor, compact: true });
   assert.deepEqual(next.items.map(item => item.id), [older.id]);
+  assert.deepEqual(next.items[0].content.matchedAttachments, [
+    { assetId: 'asset-' + older.id, filename: 'Lab Summary.xlsx', cacheStatus: 'downloadable' },
+  ]);
   assert.equal(next.nextCursor, null);
   assert.equal((await call('wechat_search_messages', { ...input, source: 'retained' })).error, 'archive_attachment_search_unavailable');
   assert.deepEqual(f.calls.mediaLookups, [[other.id, missing.id], [picked.id], [older.id]]);
@@ -7248,6 +7303,11 @@ test('recall copies require active listening, match the original, and stay insid
   const matches = await call('wechat_search_messages', { ...query, keyword: 'synthetic receipt', kinds: ['recalled'],
     from: recalledAt, to: new Date(f.now() + 1).toISOString() });
   assert.deepEqual(matches.items, copies.items);
+  const compactCopy = await call('wechat_search_messages', { ...query, keyword: 'synthetic receipt', compact: true });
+  assert.equal(compactCopy.compact, true);
+  assert.equal(compactCopy.items[0].snippet, body);
+  assert.equal(compactCopy.items[0].recalledAt, recalledAt);
+  assert.equal(compactCopy.items[0].content.media, undefined);
   assert.deepEqual((await call('wechat_search_messages', { ...query, to: recalledAt })).items, []);
   assert.deepEqual((await call('wechat_get_messages', { ...query, chatId: privateChat.threadId })).items, []);
   assert.deepEqual((await call('wechat_get_messages', { ...query, source: 'retained' })).items, []);

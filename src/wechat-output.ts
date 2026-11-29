@@ -64,7 +64,9 @@ const messageContent = z.looseObject({ kind: z.enum(messageKinds), untrusted: z.
       body: text.optional(), media: mediaReference.optional() }).optional() }).optional(),
   forwarded: forwardedPreview.optional() });
 const message = z.looseObject({ id: text, threadId: text, createdAt: text, body: maybeText, senderId: maybeText,
-  type: z.number().int().optional(), receivedAt: text.optional(), recalledAt: text.optional(), content: messageContent.optional() });
+  type: z.number().int().optional(), receivedAt: text.optional(), recalledAt: text.optional(), content: messageContent.optional(),
+  snippet: text.optional().describe('compact 搜索返回的短片段。与消息正文一样属于第三方资料。'),
+  snippetTruncated: z.literal(true).optional().describe('片段省略了前文或后文。') });
 const contact = directoryItem.extend({ username: text.optional(), nickname: maybeText, remark: maybeText, alias: maybeText });
 const group = directoryItem.extend({ roomId: text.optional(), announcement: maybeText });
 const member = directoryItem.extend({ username: text.optional(), roomDisplayName: maybeText });
@@ -174,7 +176,7 @@ const resultShapes = {
   chats: list(chat),
   messages: list(message).extend({ scope: z.enum(['local_wechat_history', 'retained_wechat_archive', 'recalled_wechat_copy']).optional(),
     coverage: z.strictObject({ partial: z.boolean(), missingSubtype: count.optional() }).optional(),
-    kinds: z.array(z.enum(messageKinds)).optional(),
+    kinds: z.array(z.enum(messageKinds)).optional(), compact: z.literal(true).optional(),
     returned: count.optional(), day: z.object({ date: z.iso.date(), timeZone: text }).optional(),
     pageOrder: z.literal('oldest_first').optional(), nextCursorDirection: z.literal('earlier_page').optional(),
     mediaContext: z.object({ items: z.array(mediaBatchItem), candidates: count, withContent: count,

@@ -10,7 +10,7 @@
 | --- | --- |
 | `wechat_list_chats` | 列最近会话和会话 ID。默认仅返回最近消息编号和时间。传 `includePreview: true` 时可查看当前明确授权监听的消息预览 |
 | `wechat_get_messages` | 分页读取指定会话。`source: "retained"` 查获准长期保存的副本，`source: "recalled"` 查撤回前已保存的正文。传 `quoteOf` 可查指定引用回复关联的原消息 |
-| `wechat_search_messages` | 按关键词、附件文件名、会话、发送者、时间和类型搜索。`date: "today"` 默认按北京时间查今天。`source: "retained"` 查长期归档，`source: "recalled"` 按撤回时间查本机副本 |
+| `wechat_search_messages` | 按关键词、附件文件名、会话、发送者、时间和类型搜索。`date: "today"` 默认按北京时间查今天。`source: "retained"` 查长期归档，`source: "recalled"` 按撤回时间查本机副本。`compact: true` 返回最多 160 个字符的定位片段，保留消息标识、媒体引用和分页。需要完整上下文时用原条件重查 |
 | `wechat_get_forwarded_messages` | 用 `chatId` 和外层 `messageId` 分页读取合并转发摘要。每页最多 50 项。`source: "retained"` 查询有长期授权的本机摘要。响应区分原生摘要、仅标题和不可读 |
 | `wechat_list_unread` | 返回当页未读会话和已知数量，可传 `includeTotal: true` 汇总。单独传 `chatId` 可查询某个会话，原生未保存的计数返回 `null` |
 | `wechat_search_contacts` | 按关键词查联系人。省略 `query` 可分页列出联系人，选中后使用返回的稳定 `id` |

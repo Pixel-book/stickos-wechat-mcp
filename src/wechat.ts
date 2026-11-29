@@ -29,7 +29,7 @@ import { analyzeMedia, analyzePlainText, analyzeVideo, documentTextOffsetLimit, 
 import type { DocumentTextSlice, OfficeImagePage, OfficeImageRequest, SpeechLanguage } from './wechat-media-analysis.js';
 import { MediaWork } from './wechat-media-work.js';
 import type { MediaWorkScope } from './wechat-media-work.js';
-import { describeMessages, quotedServerId } from './wechat-message-content.js';
+import { compactMessageSearch, describeMessages, quotedServerId, searchSnippetLimit } from './wechat-message-content.js';
 import type { MissingQuoteOriginal } from './wechat-message-content.js';
 import { resolveMessageDay } from './wechat-message-date.js';
 import type { MessageDay } from './wechat-message-date.js';
@@ -803,7 +803,7 @@ export class Wechat {
     }, allowed);
   }
 
-  private async retainedMessages(query: ArchiveQuery, source: ArchiveSource, allowed: () => boolean, chronological?: boolean) {
+  private async retainedMessages(query: ArchiveQuery, source: ArchiveSource, allowed: () => boolean, chronological?: boolean, compact?: boolean) {
     const account = this.account!;
     try {
       if (!await account.check(true)) return failure('account_unverified', '微信账号暂未通过本机身份核对，请查看连接状态。');
@@ -813,9 +813,10 @@ export class Wechat {
       if (!page) return failure('invalid_archive_cursor', '归档游标已失效。请保持查询条件一致，并从第一页重新查询。');
       const result = chronologicalPage(page, chronological);
       const items = describeMessages(result.items, undefined, undefined, { retained: true, includeMedia: !recalled });
-      return success({ ...result, items, returned: items.length, scope: recalled ? 'recalled_wechat_copy' : 'retained_wechat_archive',
+      const output = { ...result, items, returned: items.length, scope: recalled ? 'recalled_wechat_copy' : 'retained_wechat_archive',
         ...(query.kinds ? { kinds: query.kinds } : {}),
-        ...(query.day ? { day: { date: query.day.date, timeZone: query.day.timeZone } } : {}) });
+        ...(query.day ? { day: { date: query.day.date, timeZone: query.day.timeZone } } : {}) };
+      return success(compact ? compactMessageSearch(output, query.keyword) : output);
     } catch {
       return failure('archive_unavailable', '暂时无法读取微信本机归档。');
     }
@@ -3064,13 +3065,14 @@ export class Wechat {
     server.registerTool('wechat_search_messages', {
       description: '按正文、附件名、会话、发送者、日期或类型查询。date=today 默认按北京时间查今天，翻页用 day 中的确切日期和时区。chronological=true 将页内按原始时间升序排列，后续页向更早读取。理解表情、反讽或语气时先读取同一会话的连续消息，再批量查图像及表情帧。只给出有上下文依据的解读，证据不足时保留多种可能。content.status 标明解析情况。正文搜索可能漏掉无正文的媒体。合并转发用 wechat_get_forwarded_messages 分页，引用原文用 wechat_get_messages 的 quoteOf。source=retained 查长期保存副本。coverage.partial 表示结果不全。空页有 nextCursor 时，应按原筛选条件继续。' + untrusted,
       inputSchema: { ...pageInput, source: sourceInput, keyword: searchText.optional(), chatId: chatIdSchema.optional(),
+        compact: z.boolean().optional().describe(`只需定位消息时传 true。每条最多 ${searchSnippetLimit} 个字符，保留消息标识、媒体引用和分页。需要完整上下文时用原条件重查。`),
         attachmentName: searchText.optional().describe('匹配原生附件文件名的一部分，省略 keyword 可找到正文为空的文件。'),
         senderId: chatIdSchema.optional(), from: dateInput.optional(), to: dateInput.optional(),
         date: messageDateInput, timeZone: messageTimeZoneInput, chronological: chronologicalInput,
         kinds: z.array(z.enum(messageKinds)).min(1).max(messageKinds.length).optional()
           .describe('匹配任一种内容类型。例如 file 文件、forwarded 合并转发、voice 语音、announcement 群公告、file_upload_notice 上传通知。可以与原生数字 type 同时使用。'),
         type: z.number().int().min(0).max(2_147_483_647).optional() }, outputSchema: wxOutput.messages, annotations: readOnly,
-    }, ({ source, keyword, attachmentName, chatId, senderId, from, to, type, date, timeZone, chronological, kinds: requestedKinds, ...page }, extra) => {
+    }, ({ source, keyword, attachmentName, chatId, senderId, from, to, type, date, timeZone, chronological, kinds: requestedKinds, compact, ...page }, extra) => {
       if ((date && (from || to)) || (timeZone && !date)) {
         return failure('invalid_date_query', '请单独使用 date 和可选时区，或使用 from、to 时间范围。');
       }
@@ -3080,7 +3082,7 @@ export class Wechat {
       const kinds = requestedKinds && [...new Set(requestedKinds)].sort();
       const filters = { chatId, senderId, from, to, type, day, kinds };
       const allowed = () => !extra.mcpReq.signal.aborted && Boolean(this.readGrantActive(principal));
-      if (source && source !== 'native') return attachmentName === undefined ? this.retainedMessages({ ...page, ...filters, keyword }, source, allowed, chronological)
+      if (source && source !== 'native') return attachmentName === undefined ? this.retainedMessages({ ...page, ...filters, keyword }, source, allowed, chronological, compact)
         : failure('archive_attachment_search_unavailable', '本机副本保存获准的消息正文。请在原生微信历史中按附件名查找。');
       const filename = attachmentName?.normalize('NFKC').toLowerCase();
       const path = chatId ? '/threads/' + encodeURIComponent(chatId) + '/messages' : '/messages';
@@ -3092,9 +3094,10 @@ export class Wechat {
           const matchedAttachments = data.attachmentMatches?.get(String(item.id));
           return { ...item, content: { ...record(item.content), media: { chatId: item.threadId, messageId: item.id }, matchedAttachments } };
         }) : result.items;
-        return { ...result, items, returned: items.length, scope: 'local_wechat_history',
+        const output = { ...result, items, returned: items.length, scope: 'local_wechat_history',
           ...(kinds ? { kinds } : {}),
           ...(day ? { day: { date: day.date, timeZone: day.timeZone } } : {}) };
+        return compact ? compactMessageSearch(output, keyword) : output;
       }, allowed);
     });
     server.registerTool('wechat_get_forwarded_messages', {

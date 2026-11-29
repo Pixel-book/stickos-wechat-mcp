@@ -152,6 +152,8 @@ try {
   }
   const search = tools.find(tool => tool.name === 'wechat_search_messages');
   assert.equal(search?.inputSchema.properties?.attachmentName?.type, 'string');
+  assert.equal(search?.inputSchema.properties?.compact?.type, 'boolean');
+  assert.equal(search?.outputSchema.properties?.items?.items?.properties?.snippet?.type, 'string');
   assert.equal(search?.outputSchema.properties?.items?.items?.properties?.content?.properties?.matchedAttachments?.type, 'array');
   const attachmentFormats = tools.find(tool => tool.name === 'wechat_send_attachment')?.inputSchema.properties?.mime?.enum;
   assert.ok(attachmentFormats?.includes('application/pdf'));
@@ -423,7 +425,9 @@ try {
   assert.equal(status.notifications.state, 'disabled');
   const chats = await tool('wechat_list_chats', { limit: 1 });
   assert.ok(chats.items.every(item => !item.lastMessage || !Object.hasOwn(item.lastMessage, 'text')));
-  await tool('wechat_search_messages', { keyword: 'stickos-release-check-no-match-f25b9a', limit: 1 });
+  const compact = await tool('wechat_search_messages', { keyword: 'stickos-release-check-no-match-f25b9a', limit: 1, compact: true });
+  assert.equal(compact.compact, true);
+  assert.deepEqual(compact.items, []);
   const archive = await tool('wechat_search_messages', { source: 'retained', keyword: 'stickos-release-check-no-match-f25b9a', limit: 1 });
   assert.deepEqual(archive.items, []);
   assert.equal(archive.scope, 'retained_wechat_archive');

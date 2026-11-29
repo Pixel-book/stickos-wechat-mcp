@@ -7,6 +7,33 @@ import type { MessageKind } from './wechat-message-kind.js';
 
 const text = (value: unknown, maximum = 2048) => typeof value === 'string' && value.length
   ? value.replace(/[\u0000\u202a-\u202e\u2066-\u2069]/gu, '').slice(0, maximum) : undefined;
+export const searchSnippetLimit = 160;
+
+function searchSnippet(value: string, keyword?: RegExp) {
+  const match = keyword?.exec(value);
+  let start = 0;
+  if (match) {
+    const padding = Math.min(32, Math.max(0, searchSnippetLimit - [...match[0]].length));
+    const previous = value.slice(Math.max(0, match.index - padding * 2), match.index);
+    start = match.index - [...previous].slice(-padding).join('').length;
+  }
+  const excerpt = [...value.slice(start, start + searchSnippetLimit * 2)].slice(0, searchSnippetLimit).join('');
+  return { snippet: text(excerpt), ...(start > 0 || start + excerpt.length < value.length ? { snippetTruncated: true } : {}) };
+}
+
+export function compactMessageSearch<T extends { items: unknown[] }>(page: T, keyword?: string) {
+  const literal = keyword ? new RegExp(keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'iu') : undefined;
+  const items = page.items.map(row => {
+    const item = record(row);
+    const { id, threadId, createdAt, receivedAt, recalledAt, senderId, direction, type, body } = item;
+    const { kind, status, reason, native, media, matchedAttachments, sticker, forwarded, link } = record(item.content);
+    const excerpt = kind === 'forwarded' ? record(forwarded).title : body ?? record(link).title;
+    return { id, threadId, createdAt, receivedAt, recalledAt, senderId, direction, type,
+      ...(typeof excerpt === 'string' ? searchSnippet(excerpt, literal) : {}),
+      content: { kind, untrusted: true, status, reason, native, media, matchedAttachments, sticker } };
+  });
+  return { ...page, items, compact: true };
+}
 
 function publicLink(value: unknown) {
   if (typeof value !== 'string' || value.length > 2048 || /[\p{Cc}\s\\]/u.test(value)) return;
