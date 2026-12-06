@@ -397,7 +397,9 @@ try {
   assert.equal(sendTool?.outputSchema?.properties?.retryAt?.type, 'string');
   assert.equal(sendTool?.outputSchema?.properties?.replayed?.const, true);
   assert.equal(sendTool?.inputSchema?.properties?.requireDirect?.type, 'boolean');
-  assert.match(client.getInstructions() ?? '', /可以直接发普通文本/);
+  const sendInstructions = client.getInstructions() ?? '';
+  assert.match(sendInstructions, /长期授权.{0,8}直接发普通文本/);
+  assert.match(sendInstructions, /卡片确认本条普通文本/);
   const sendPolicy = tools.find(tool => tool.name === 'wechat_list_send_whitelist');
   assert.equal(sendPolicy?.inputSchema?.properties?.chatId?.type, 'string');
   assert.equal(sendPolicy?.outputSchema?.properties?.directTextAuthorized?.type, 'boolean');
