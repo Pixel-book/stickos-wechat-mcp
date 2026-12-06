@@ -3827,11 +3827,14 @@ export class Wechat {
     if (sendScope) {
       const chatCard = Boolean(this.account && this.resource.path === '/wechat/mcp');
       if (chatCard) {
-        server.registerResource('stickos-send-confirmation', sendConfirmationUri, { mimeType: chatDraftUiMime }, async (uri, { mcpReq: { signal } }) => {
-          const text = await readFile(new URL('../ops/wechat-send-confirmation.html', import.meta.url), { encoding: 'utf8', signal });
-          if (!this.readGrantActive(principal)) throw new ProtocolError(INVALID_REQUEST, '读取授权已失效。');
-          return { contents: [{ uri: uri.href, mimeType: chatDraftUiMime, text, _meta: { ui: { csp: {} } } }] };
-        });
+        for (const template of [sendConfirmationUri, 'ui://stickos/wechat-send-confirmation-v1.html']) {
+          server.registerResource(template === sendConfirmationUri ? 'stickos-send-confirmation' : 'stickos-send-confirmation-v1',
+            template, { mimeType: chatDraftUiMime }, async (uri, { mcpReq: { signal } }) => {
+              const text = await readFile(new URL('../ops/wechat-send-confirmation.html', import.meta.url), { encoding: 'utf8', signal });
+              if (!this.readGrantActive(principal)) throw new ProtocolError(INVALID_REQUEST, '读取授权已失效。');
+              return { contents: [{ uri: uri.href, mimeType: chatDraftUiMime, text, _meta: { ui: { csp: {} } } }] };
+            });
+        }
         registerTool('wechat_decide_chat_send', {
           description: '由聊天卡片或获本人信任的客户端私下提交本人对这条普通文字的决定，返回微信回执。',
           inputSchema: z.strictObject({ approvalId: z.string().regex(/^[A-Za-z0-9_-]{24}$/),

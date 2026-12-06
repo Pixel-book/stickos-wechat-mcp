@@ -3223,7 +3223,8 @@ test('synthetic chat draft exposes an authenticated view and fixed fixture witho
   const { tools } = await call.list();
   assert.equal(tools.find(tool => tool.name === 'wechat_test_chat_attachment')._meta.ui.resourceUri, uiUri);
   const { resources } = await call.listResources();
-  assert.deepEqual(resources.map(({ uri }) => uri), ['ui://stickos/wechat-send-confirmation-v2.html',
+  assert.match((await call.readResource('ui://stickos/wechat-send-confirmation-v1.html')).contents[0].text, /输入「确认发送」后按回车/);
+  assert.deepEqual(resources.map(({ uri }) => uri), ['ui://stickos/wechat-send-confirmation-v2.html', 'ui://stickos/wechat-send-confirmation-v1.html',
     uiUri, 'ui://stickos/wechat-chat-draft-v1.html', 'ui://stickos/wechat-chat-draft-v2.html',
     'ui://stickos/wechat-chat-draft-v3.html', 'ui://stickos/wechat-chat-draft-v4.html', 'ui://stickos/wechat-chat-draft-v5.html', 'ui://stickos/wechat-chat-draft-v6.html',
     'ui://stickos/wechat-chat-draft-v7.html', 'ui://stickos/wechat-chat-draft-v8.html', 'ui://stickos/wechat-chat-draft-v9.html', 'ui://stickos/wechat-chat-draft-v10.html',

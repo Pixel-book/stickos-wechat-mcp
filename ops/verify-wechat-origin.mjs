@@ -151,6 +151,7 @@ try {
   assert.deepEqual(tools.find(tool => tool.name === 'wechat_decide_chat_send')?._meta?.ui?.visibility, ['app']);
   const cardResource = await client.readResource({ uri: sendTemplate });
   assert.match(cardResource.contents[0].text, /输入「确认发送」后按回车/);
+  assert.equal((await client.readResource({ uri: 'ui://stickos/wechat-send-confirmation-v1.html' })).contents[0].text, cardResource.contents[0].text);
   assert.equal(tools.find(tool => tool.name === 'wechat_prepare_text_batch')?.annotations?.readOnlyHint, false);
   const login = tools.find(tool => tool.name === 'wechat_request_login');
   assert.deepEqual(login?.inputSchema.properties?.method?.enum, ['management', 'saved-device']);
