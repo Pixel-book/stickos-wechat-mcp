@@ -1206,7 +1206,7 @@ acceptance: try {
         const step = Math.floor(Date.now() / 30_000);
         return [step - 1, step, step + 1].some(value => !usedSteps.has(value));
       }, 35_000);
-      const approved = await form('/oauth/authorize', cookie(consent, 'mcp_hub_consent'), {
+      const approved = await form(url.pathname, cookie(consent, 'mcp_hub_consent'), {
         interaction: field(await consent.text(), 'interaction'), factor: 'totp', credential: nextCode(), action: 'approve', allow_send: 'yes',
       });
       const callback = new URL(approved.headers.get('location'));

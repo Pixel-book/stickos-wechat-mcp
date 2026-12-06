@@ -3827,7 +3827,7 @@ export class Wechat {
       registerTool('wechat_send_message', {
         description: this.account ? '发送本人指定的普通文本。长期授权会话直接提交微信。ChatGPT 中，逐条审批和未设置过权限的已核实收件人由本人在当前聊天卡片确认本条消息；禁止发送的会话会拒绝。'
           + '根据本人指令或本人配置的工作流确定收件人及正文。语音或自动化要求直接发送时传 requireDirect=true，权限不足时不会新建草稿。'
-          + 'confirmationSurface=chat_card 时展示卡片，提示本人核对并点击确认。要求先查看草稿时传 requireConfirmation=true。客户端的操作确认单独生效。'
+          + '仅在 ownerConfirmationRequired 为 true 时提示 StickOS 审批。confirmationSurface=chat_card 时展示卡片，提示本人核对并点击确认。要求先查看草稿时传 requireConfirmation=true。客户端的操作确认单独生效。'
           + '为每次新发送生成唯一的 idempotencyKey，重试或找回回执时复用原键、正文和会话。replayed=true 表示返回原回执，没有再次发送。'
           + '频控拒发提供 retryAt。到时若仍需发送，用新幂等键发起请求。'
           + '用 chatId 核对会话，可直接转述 message。仅在 sent 为 true 时报告发送成功。sent 为 null 时可用 approvalId 查回执。'
