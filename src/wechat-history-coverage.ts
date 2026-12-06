@@ -3,7 +3,7 @@ import { record } from './wechat-api.js';
 
 const historyReason = z.enum(['local_database_key_unavailable', 'local_database_key_mismatch',
   'local_database_unsupported_schema', 'local_database_partial', 'local_coverage_unknown',
-  'scan_page_limit', 'scan_deadline', 'cursor_cycle', 'attachment_index_partial', 'snapshot_changed', 'snapshot_row_changed',
+  'scan_page_limit', 'scan_deadline', 'cursor_cycle', 'attachment_index_partial', 'snapshot_changed', 'snapshot_unverified', 'snapshot_row_changed',
   'continuation_unknown']);
 export type HistoryReason = z.infer<typeof historyReason>;
 

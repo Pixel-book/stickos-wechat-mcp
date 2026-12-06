@@ -944,6 +944,9 @@ export class Wechat {
         nativeEventBoundary = raw.asOfEventCursor;
       } else if (raw.sourceGeneration !== generation || raw.asOfEventCursor !== nativeEventBoundary) {
         reasons.add('snapshot_changed');
+      } else if (typeof generation !== 'string' || !generation.trim() || typeof nativeEventBoundary !== 'string'
+        || !/^\d{1,20}$/.test(nativeEventBoundary)) {
+        reasons.add('snapshot_unverified');
       }
       pagesScanned++;
       addNativeCoverage(reasons, raw.coverage);
@@ -952,7 +955,8 @@ export class Wechat {
         return item.deleted === true || (typeof raw.sourceGeneration === 'string' && typeof item.version === 'string'
           && item.version !== raw.sourceGeneration);
       })) reasons.add('snapshot_row_changed');
-      pastStart = !reasons.has('snapshot_changed') && typeof raw.nextCursor === 'string' && !visited.has(raw.nextCursor)
+      pastStart = !reasons.has('snapshot_changed') && !reasons.has('snapshot_unverified')
+        && typeof raw.nextCursor === 'string' && !visited.has(raw.nextCursor)
         && this.passedMessageStart(raw, filters.chatId, from);
       const page = this.messages(pastStart ? { ...raw, nextCursor: null } : raw, filters, false);
       if (attachmentName === undefined) return page;
@@ -987,7 +991,8 @@ export class Wechat {
     }
     if (page.nextCursor === undefined) reasons.add('continuation_unknown');
     partial ||= !singlePage && page.items.length === 0 && typeof page.nextCursor === 'string';
-    partial ||= reasons.has('snapshot_changed') || reasons.has('snapshot_row_changed') || reasons.has('continuation_unknown');
+    partial ||= reasons.has('snapshot_changed') || reasons.has('snapshot_unverified')
+      || reasons.has('snapshot_row_changed') || reasons.has('continuation_unknown');
     const pagination = reasons.has('cursor_cycle') ? 'cursor_cycle' : pastStart ? 'range_start_reached'
       : page.nextCursor === null ? 'exhausted' : typeof page.nextCursor === 'string' ? 'more' : 'unknown';
     const historyCoverage: HistoryCoverage = { pagination, reasons: [...reasons], pagesScanned,

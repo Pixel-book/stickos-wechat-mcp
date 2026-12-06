@@ -2289,6 +2289,27 @@ test('history checkpoint precedes concurrent events and changed native snapshots
   assert.ok(events.items.some(event => event.kind === 'connection' && event.state === 'online'));
 });
 
+test('multi-page history confirms an interval only for a verifiably stable native snapshot', async (t) => {
+  const f = await fixture(t);
+  const call = await oauth(t, f, 'wechat:read');
+  const from = new Date(f.now() - 60_000).toISOString();
+  const to = new Date(f.now()).toISOString();
+  const query = { from, to, chatId: f.group };
+  for (const [markers, stable] of [
+    [{}, false], [{ sourceGeneration: 'view-a' }, false], [{ asOfEventCursor: '0' }, false],
+    [{ sourceGeneration: '', asOfEventCursor: '' }, false], [{ sourceGeneration: 'view-a', asOfEventCursor: '0' }, true],
+  ]) {
+    const page = { ...markers, items: [], coverage: { partial: false } };
+    f.calls.messagePages = new Map([['', { ...page, nextCursor: 'second' }], ['second', { ...page, nextCursor: null }]]);
+    const result = await call('wechat_search_messages', query);
+    assert.equal(result.historyCoverage.pagesScanned, 2);
+    assert.equal(result.historyCoverage.pagination, 'exhausted');
+    assert.deepEqual(result.historyCoverage.confirmedLocalRange, stable ? { from, to } : null);
+    assert.equal(result.historyCoverage.reasons.includes('snapshot_unverified'), !stable);
+    assert.equal(result.coverage.partial, !stable);
+  }
+});
+
 test('native history reports storage and permission failures separately from invalid continuations', async (t) => {
   const f = await fixture(t);
   const call = await oauth(t, f, 'wechat:read');
