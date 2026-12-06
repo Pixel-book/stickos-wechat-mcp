@@ -12,7 +12,7 @@ const reportableErrors = new Set([
   'media_download_rate_limited', 'media_download_unsupported', 'media_format_unsupported', 'media_too_large',
   'download_in_progress', 'sticker_resource_missing', 'sticker_decode_failed', 'unsafe_attachment',
   'insufficient_scope', 'owner_confirmation_required', 'recipient_not_allowed', 'send_authorization_revoked',
-  'recipient_not_verified', 'conflicting_send_options', 'confirmation_unavailable', 'draft_missing', 'direct_send_not_authorized',
+  'recipient_not_verified', 'conflicting_send_options', 'confirmation_unavailable', 'invalid_send_confirmation', 'draft_missing', 'direct_send_not_authorized',
   'send_rate_limited', 'send_outcome_unknown', 'send_rejected', 'idempotency_conflict', 'session_changed',
   'invalid_date_query', 'invalid_time_range', 'invalid_time_zone', 'invalid_unread_query', 'batch_limit',
   'not_a_quote', 'quote_not_available', 'not_forwarded', 'forwarded_not_available', 'operator_unavailable',

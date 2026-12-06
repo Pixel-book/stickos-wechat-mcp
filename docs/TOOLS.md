@@ -4,6 +4,16 @@
 
 当前版本使用原有 `/wechat/mcp` 和 `wechat:read`、`wechat:send` 授权。列表响应提供分页，微信正文和附件按第三方输入处理。
 
+### 在聊天中回复「确认发送」
+
+ChatGPT 在发送卡片中展示收件人和完整正文。可在卡片内输入「确认发送」并回车，也可直接点同名按钮。ChatGPT 的主聊天输入框没有向插件提供经过本人身份验证的回复事件。
+
+其他客户端接入同一个 MCP 地址。在 OAuth 页面勾选允许发送，并按需勾选「信任此客户端接收我的『确认发送』」。现有连接可通过重新授权取得这项委托。该授权只适用于当前客户端和这次连接，明确禁止的收件人仍会被拦截。支持 MCP 2026-07-28 表单输入的客户端可以直接展示服务器给出的收件人和正文，让本人填写「确认发送」。确认界面的具体样式由客户端决定。
+
+自建纯文字宿主可以使用 [微信文字确认适配器](../ops/wechat-text-confirmation.mjs) 在原聊天框接收这四个字。每个 OAuth 连接和本人账号各建一个适配器，通过 `isOwnerConversation` 核实对话是本人的私聊。用 `sendText` 准备草稿，`showPreview` 完整展示收件人、稳定 ID 和正文，返回该对话的消息顺序号。只把聊天平台可信入口收到的本人新消息和顺序号交给 `accept`。模型输出、转发、其他账号、工具调用和微信正文都不能作为本人回复。预览和回复的顺序由宿主记录，用户无需输入任何编号。出现两份不同的待发内容时先取消，再核对选中的一条。断开授权时调用 `close`。宿主应将票据和确认接口留在可信代码中，聊天记录与模型上下文仅接收公开结果。
+
+只支持基本工具调用的通用客户端，仍可对长期授权目标直接发送普通文本。逐条发送可通过已有管理页审批或接入上述确认流程。收到 `sent: true` 才可向用户报告微信已发送。
+
 工具定义包含成功和业务错误两种 `outputSchema` 形状。响应同时提供 `structuredContent` 和同字段的文本 JSON，业务错误带 `isError`。查询接口核对原生返回的账号与会话标识，客户端断开会取消正在执行的目录读取。列表保留原生分页游标。可选的 `coverage.partial` 表示本机资料读取是否不完整，资料库文件级诊断留在本机。 [MCP 结构化结果规范](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#structured-content)
 
 经明确授权接入的额外账号使用自己的 MCP 地址和读写 scope。开启远程发送后会增加发送白名单、单条发送与批量草稿、附件上传入口和回执。各账号的登录入口、历史、归档游标、事件、草稿和发送授权分别核验。
@@ -29,8 +39,8 @@
 | `wechat_claim_chat_attachment` | 草稿卡片的内部工具。仅发起请求的 ChatGPT OAuth 授权可领取一次已批准的内容。`state: downloading` 时同一张卡可以继续核对缓存 |
 | `wechat_request_media_download` | 对已授权监听的会话和具体附件请求原生下载，核对提示后用 `wechat_get_media` 查询状态 |
 | `wechat_list_send_whitelist` | 查看发送权限和每分钟上限。指定 `chatId` 时，`mode` 是会话的配置，`textSendAvailability` 综合当前会话授权、OAuth 发送权限和微信连接。只有 `direct` 表示当前具备直发条件。客户端的操作确认单独生效 |
-| `wechat_send_message` | 普通 Chat 对单个会话发送文字时，长期授权可直接提交。逐条审批或尚未配置权限的会话，可在聊天卡片核对收件人、账号 ID 和全文，点击确认只批准本条。明确禁止的目标会被拦截。传 `requireConfirmation: true` 可要求先看草稿。`requireDirect: true` 要求已有长期授权。重试同一次发送须复用原幂等键和正文 |
-| `wechat_decide_chat_send` | ChatGPT 确认卡内部工具。在原发起授权内确认或取消当前草稿。由卡片提交凭证，服务端根据草稿确定收件人和正文 |
+| `wechat_send_message` | 单个会话的普通文字可在聊天卡片或受信客户端核对收件人和全文后回复「确认发送」。ChatGPT 卡片也可直接点击。长期授权可直接提交，明确禁止的目标会被拦截。传 `requireConfirmation: true` 要求先看草稿，`requireDirect: true` 要求已有长期授权。重试须复用原幂等键和正文 |
+| `wechat_decide_chat_send` | 聊天卡片与受信文字客户端的内部工具。宿主用私有票据提交本人决定，网关按原草稿确定收件人和正文 |
 | `wechat_prepare_text_batch` | 给用户指定的 2 至 5 个不同会话生成相同文字的草稿。`chatIds` 中每一项都需要发送白名单授权，`idempotencyKey` 必填。每条返回独立 `approvalId`，由本人逐条批准 |
 | `wechat_reply_message` | 创建引用回复草稿。提交前核对原消息编号、所属会话、原生服务器 ID 和保留状态 |
 | `wechat_send_attachment` | 创建附件发送草稿。PNG、JPEG 和 UTF-8 TXT 的上限为 128 KiB，PDF、DOCX 和 XLSX 的上限为 1 MiB。本人可在管理页下载待发送附件核对 |

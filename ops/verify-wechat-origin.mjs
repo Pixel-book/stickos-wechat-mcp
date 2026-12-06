@@ -146,11 +146,11 @@ try {
   assert.equal(tools.length, 31);
   const textSender = tools.find(tool => tool.name === 'wechat_send_message');
   const sendTemplate = textSender?._meta?.ui?.resourceUri;
-  assert.equal(sendTemplate, 'ui://stickos/wechat-send-confirmation-v1.html');
+  assert.equal(sendTemplate, 'ui://stickos/wechat-send-confirmation-v2.html');
   assert.equal(textSender.inputSchema.properties.requireConfirmation.type, 'boolean');
   assert.deepEqual(tools.find(tool => tool.name === 'wechat_decide_chat_send')?._meta?.ui?.visibility, ['app']);
   const cardResource = await client.readResource({ uri: sendTemplate });
-  assert.match(cardResource.contents[0].text, /确认发送/);
+  assert.match(cardResource.contents[0].text, /输入「确认发送」后按回车/);
   assert.equal(tools.find(tool => tool.name === 'wechat_prepare_text_batch')?.annotations?.readOnlyHint, false);
   const login = tools.find(tool => tool.name === 'wechat_request_login');
   assert.deepEqual(login?.inputSchema.properties?.method?.enum, ['management', 'saved-device']);
@@ -399,7 +399,7 @@ try {
   assert.equal(sendTool?.inputSchema?.properties?.requireDirect?.type, 'boolean');
   const sendInstructions = client.getInstructions() ?? '';
   assert.match(sendInstructions, /长期授权.{0,8}直接发普通文本/);
-  assert.match(sendInstructions, /卡片确认本条普通文本/);
+  assert.match(sendInstructions, /ChatGPT 卡片或受信客户端.*回复「确认发送」/);
   const sendPolicy = tools.find(tool => tool.name === 'wechat_list_send_whitelist');
   assert.equal(sendPolicy?.inputSchema?.properties?.chatId?.type, 'string');
   assert.equal(sendPolicy?.outputSchema?.properties?.directTextAuthorized?.type, 'boolean');

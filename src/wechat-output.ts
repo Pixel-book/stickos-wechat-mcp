@@ -163,7 +163,7 @@ const sendStatus = z.looseObject({
   authorizationMode: z.enum(['approval', 'direct']).optional(), nativeState: text.optional(),
   deliveryStatus: z.enum(['not_submitted', 'submitting', 'native_pending', 'accepted', 'sent', 'not_sent', 'unknown']).optional(),
   ownerConfirmationRequired: z.boolean().optional().describe('本条是否仍需本人确认。'),
-  confirmationSurface: z.enum(['chat_card', 'management']).optional().describe('chat_card 表示在当前 ChatGPT 对话中核对并点击确认。'),
+  confirmationSurface: z.enum(['chat_card', 'client_reply', 'mcp_input', 'management']).optional().describe('chat_card 使用聊天卡片，client_reply 和 mcp_input 由已授权的客户端接收本人对当前草稿的文字确认。'),
   sent: z.boolean().nullable().optional().describe('true 表示微信确认已发送，false 表示未发送，null 表示尚未确认。'),
   replayed: z.literal(true).optional().describe('复用原幂等键查到了已有回执，本次没有再次提交。'),
   retryAt: text.optional().describe('频控拒发时返回当前窗口的最早重试时间，使用 ISO 8601。届时可用新的幂等键发起发送。'),

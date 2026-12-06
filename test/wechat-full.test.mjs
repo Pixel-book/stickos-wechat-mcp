@@ -461,6 +461,7 @@ async function oauth(t, f, scopes = 'wechat:read wechat:send offline_access', op
   const approve = await form(f, '/oauth/authorize', headerCookie(page, 'mcp_hub_consent'), {
     interaction: field(consent, 'interaction'), factor: 'totp', credential: goodCode(f.now()), action: 'approve',
     ...(opts.allowSend !== false ? { allow_send: 'yes' } : {}),
+    ...(opts.allowClientConfirmation ? { allow_client_confirmation: 'yes' } : {}),
   });
   assert.equal(approve.status, 303);
   const returned = new URL(approve.headers.get('location'));
@@ -3222,7 +3223,7 @@ test('synthetic chat draft exposes an authenticated view and fixed fixture witho
   const { tools } = await call.list();
   assert.equal(tools.find(tool => tool.name === 'wechat_test_chat_attachment')._meta.ui.resourceUri, uiUri);
   const { resources } = await call.listResources();
-  assert.deepEqual(resources.map(({ uri }) => uri), ['ui://stickos/wechat-send-confirmation-v1.html',
+  assert.deepEqual(resources.map(({ uri }) => uri), ['ui://stickos/wechat-send-confirmation-v2.html',
     uiUri, 'ui://stickos/wechat-chat-draft-v1.html', 'ui://stickos/wechat-chat-draft-v2.html',
     'ui://stickos/wechat-chat-draft-v3.html', 'ui://stickos/wechat-chat-draft-v4.html', 'ui://stickos/wechat-chat-draft-v5.html', 'ui://stickos/wechat-chat-draft-v6.html',
     'ui://stickos/wechat-chat-draft-v7.html', 'ui://stickos/wechat-chat-draft-v8.html', 'ui://stickos/wechat-chat-draft-v9.html', 'ui://stickos/wechat-chat-draft-v10.html',
@@ -6336,6 +6337,96 @@ test('ordinary Chat confirms exactly one immutable text to an unconfigured verif
   assert.equal((await chat('wechat_send_message', input)).sent, true);
   assert.equal(f.calls.sendRequests, 1);
   assert.equal(f.primary.vault.rule(f.group), undefined);
+});
+
+test('owner-delegated text client can approve one grant-bound draft, without user-entered reference numbers', async t => {
+  const f = await fixture(t);
+  const existing = await oauth(t, f);
+  f.advance(31_000);
+  const owner = await oauth(t, f, undefined, { allowClientConfirmation: true });
+  assert.match(owner.consent, /name="allow_client_confirmation" value="yes">/);
+  const input = { chatId: f.group, text: 'Synthetic plain text preview', idempotencyKey: 'delegated-legacy-test' };
+  const offer = async (client, args = input) => (await client.rpc('tools/call', { name: 'wechat_send_message',
+    arguments: args, _meta: { 'stickos/user-text-confirmation': true } })).result;
+  assert.equal((await offer(existing))._meta?.sendConfirmation, undefined);
+  assert.equal((await owner.raw('wechat_send_message', input))._meta?.sendConfirmation, undefined);
+  const first = await offer(owner);
+  const card = first._meta?.sendConfirmation;
+  assert.ok(card?.ticket);
+  assert.equal(card.text, input.text);
+  assert.equal(card.chatId, input.chatId);
+  assert.equal(first.structuredContent.sent, false);
+  assert.ok(!JSON.stringify([first.content, first.structuredContent]).includes(card.ticket));
+  const args = { approvalId: card.approvalId, ticket: card.ticket, decision: 'approve' };
+  assert.equal((await existing.rpc('tools/call', { name: 'wechat_decide_chat_send', arguments: args })).result.structuredContent.error,
+    'send_authorization_revoked');
+  assert.equal(f.calls.sendRequests, 0);
+  f.calls.initialReceipt = id => ({ id, state: 'succeeded', destination: f.group });
+  assert.equal((await owner.raw('wechat_decide_chat_send', args)).structuredContent.sent, true);
+  assert.equal((await owner.raw('wechat_decide_chat_send', args)).structuredContent.sent, true);
+  assert.deepEqual(f.calls.sends, [{ threadId: input.chatId, text: input.text }]);
+  assert.equal(f.primary.vault.rule(f.group), undefined);
+});
+
+test('modern delegated MCP text review rounds bind the preview, host response and one native send', async t => {
+  const f = await fixture(t);
+  const owner = await oauth(t, f, undefined, { allowClientConfirmation: true });
+  const client = new ModernClient({ name: 'isolated-text-host', version: '1' }, {
+    versionNegotiation: { mode: { pin: '2026-07-28' } }, capabilities: { elicitation: { form: {} } },
+  });
+  t.after(() => client.close());
+  const rounds = [], prompts = [];
+  let reply, changeRetry, onPrompt;
+  client.setRequestHandler('elicitation/create', async request => {
+    prompts.push(request.params);
+    onPrompt?.();
+    return reply;
+  });
+  await client.connect(new ModernTransport(new URL(f.origin + '/wechat/mcp'), {
+    requestInit: { headers: { Authorization: 'Bearer ' + owner.tokens.access_token } },
+    fetch: async (address, init) => {
+      let request = new Request(address, init);
+      const body = request.method === 'POST' && await request.clone().json();
+      if (body.method === 'tools/call' && body.params.inputResponses && changeRetry) {
+        changeRetry(body.params);
+        request = new Request(request, { body: JSON.stringify(body) });
+      }
+      const response = await fetch(request);
+      if (body.method === 'tools/call') rounds.push({ body, result: (await response.clone().json()).result });
+      return response;
+    },
+  }));
+  const payload = { chatId: f.group, text: 'Synthetic immutable plain text.' };
+  const send = key => client.callTool({ name: 'wechat_send_message', arguments: { ...payload, idempotencyKey: key } });
+  const confirm = { action: 'accept', content: { reply: '确认发送' } };
+  f.calls.initialReceipt = id => ({ id, state: 'succeeded', destination: f.group });
+  reply = { action: 'accept', content: { reply: '我只是引用了确认发送' } };
+  assert.equal((await send('mcp-owner-wrong-text')).isError, true);
+  reply = { action: 'decline' };
+  assert.equal((await send('mcp-owner-decline')).structuredContent.sent, false);
+  reply = confirm;
+  changeRetry = params => { params.arguments.text = 'Synthetic replacement'; };
+  assert.equal((await send('mcp-owner-tampered')).isError, true);
+  changeRetry = params => { params.requestState = 'a'.repeat(24) + '.' + 'a'.repeat(43); };
+  assert.equal((await send('mcp-owner-wrong-state')).isError, true);
+  assert.equal(f.calls.sendRequests, 0);
+  changeRetry = undefined;
+  const result = await send('mcp-owner-success');
+  assert.equal(result.structuredContent.sent, true);
+  const [start, end] = rounds.slice(-2);
+  assert.equal(start.result.resultType, 'input_required');
+  assert.equal(start.result.requestState, end.body.params.requestState);
+  assert.equal(start.body.params.arguments.idempotencyKey, end.body.params.arguments.idempotencyKey);
+  assert.deepEqual(end.body.params.inputResponses.send, confirm);
+  assert.match(prompts.at(-1).message, /回复「确认发送」/);
+  assert.ok(prompts.at(-1).message.includes(payload.text) && prompts.at(-1).message.includes(payload.chatId));
+  assert.ok(!prompts.at(-1).message.includes(start.result.requestState));
+  assert.equal((await send('mcp-owner-success')).structuredContent.sent, true);
+  onPrompt = () => f.advance(5 * 60_000 + 1);
+  assert.notEqual((await send('mcp-owner-expired')).structuredContent.sent, true);
+  onPrompt = () => f.primary.vault.setPermissions(f.group, { send: false, listen: false, retain: false }, f.now());
+  assert.notEqual((await send('mcp-owner-revoked-recipient')).structuredContent.sent, true);
+  assert.deepEqual(f.calls.sends, [{ threadId: payload.chatId, text: payload.text }]);
 });
 
 test('ordinary Chat cancellation, blocking, expiry and scope checks cannot send a pending text', async t => {

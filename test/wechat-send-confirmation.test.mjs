@@ -82,6 +82,56 @@ test('only private tool-result metadata from the initialized host can arm a send
   assert.equal(ui.el('actions').hidden, true);
 });
 
+test('a trusted typed 确认发送 and Enter approve the displayed draft exactly once without entering a number', () => {
+  const ui = view();
+  const reply = ui.el('reply');
+  const enter = (overrides = {}) => reply.keydown({ isTrusted: true, key: 'Enter', preventDefault() {}, ...overrides });
+  ui.ready();
+  ui.result(payload(draft));
+  reply.value = '确认发送';
+  enter();
+  reply.input({ isTrusted: false });
+  enter();
+  ui.emit({ method: 'ui/message', params: { role: 'user', content: [{ type: 'text', text: '确认发送' }] } });
+  assert.equal(ui.posted.length, 2);
+  reply.value = '取消，别确认发送';
+  reply.input({ isTrusted: true });
+  enter();
+  reply.value = '确认发送';
+  enter();
+  reply.input({ isTrusted: true });
+  reply.compositionstart({ isTrusted: true });
+  enter();
+  reply.compositionend({ isTrusted: true });
+  for (const key of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }, { shiftKey: true }, { isTrusted: false }]) enter(key);
+  assert.equal(ui.posted.length, 2);
+  enter();
+  enter();
+  ui.click('approve', true);
+  assert.equal(reply.value, '');
+  assert.deepEqual(ui.posted.slice(2).map(x => x.data.params), [{ name: 'wechat_decide_chat_send',
+    arguments: { approvalId: draft.approvalId, ticket: draft.ticket, decision: 'approve' } }]);
+  ui.emit({ id: 2, result: done });
+  assert.equal(ui.el('status').textContent, done.structuredContent.message);
+});
+
+test('a reply cannot carry over from before preview, draft expiry, a changed preview or cancellation', () => {
+  for (const disposition of ['initial', 'expiry', 'change', 'cancel']) {
+    const ui = view(), reply = ui.el('reply');
+    ui.ready();
+    if (disposition !== 'initial') ui.result(payload(draft));
+    reply.value = '确认发送';
+    reply.input({ isTrusted: true });
+    if (disposition === 'initial') ui.result(payload(draft));
+    if (disposition === 'expiry') [...ui.timers.values()][0].callback();
+    if (disposition === 'change') ui.result(payload({ ...draft, text: '不同的正文' }));
+    if (disposition === 'cancel') ui.click('cancel', true);
+    assert.equal(reply.value, '');
+    reply.keydown({ isTrusted: true, key: 'Enter', preventDefault() {} });
+    assert.ok(!ui.posted.some(x => x.data.params?.arguments?.decision === 'approve'));
+  }
+});
+
 test('missing, malformed, changed and expired offers never submit, and terminal receipts show without a confirmation', () => {
   for (const card of [{ ...draft, expiresAt: 0 }, { ...draft, ticket: 'short' }, { ...draft, expiresAt: 'not-a-date' }]) {
     const ui = view();

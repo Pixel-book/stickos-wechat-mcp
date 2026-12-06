@@ -12,6 +12,7 @@ export interface Authorization {
   resource: string;
   scope: string;
   state?: string;
+  clientSendConfirmation?: true;
 }
 
 export interface Interaction extends Authorization {
@@ -61,6 +62,7 @@ export class State {
       "CREATE TABLE IF NOT EXISTS interactions (id TEXT PRIMARY KEY, document TEXT NOT NULL, expires INTEGER NOT NULL);" +
       "CREATE TABLE IF NOT EXISTS codes (id TEXT PRIMARY KEY, document TEXT NOT NULL, expires INTEGER NOT NULL);" +
       "CREATE TABLE IF NOT EXISTS grants (id TEXT PRIMARY KEY, clientId TEXT NOT NULL, resource TEXT NOT NULL, scope TEXT NOT NULL, expires INTEGER NOT NULL, revoked INTEGER);" +
+      "CREATE TABLE IF NOT EXISTS grant_send_confirmations (grantId TEXT PRIMARY KEY REFERENCES grants(id) ON DELETE CASCADE);" +
       "CREATE TABLE IF NOT EXISTS refresh_tokens (id TEXT PRIMARY KEY, grantId TEXT NOT NULL REFERENCES grants(id) ON DELETE CASCADE, usedAt INTEGER);" +
       "CREATE TABLE IF NOT EXISTS used_totp (step INTEGER PRIMARY KEY);" +
       "CREATE TABLE IF NOT EXISTS used_recovery_codes (hash TEXT PRIMARY KEY);" +
@@ -133,8 +135,15 @@ export class State {
     return this.db.prepare('SELECT * FROM grants WHERE id = ?').get(id) as Grant | undefined;
   }
 
-  storeGrant(grant: Grant) {
+  storeGrant(grant: Grant, clientSendConfirmation = false) {
     this.db.prepare('INSERT INTO grants VALUES (@id, @clientId, @resource, @scope, @expires, NULL)').run(grant);
+    if (clientSendConfirmation) this.db.prepare('INSERT INTO grant_send_confirmations (grantId) VALUES (?)').run(grant.id);
+  }
+
+  clientMayConfirmSend(grantId: string, clientId: string, resource: string, now: number): boolean {
+    return Boolean(this.db.prepare('SELECT 1 FROM grant_send_confirmations c JOIN grants g ON g.id = c.grantId '
+      + 'WHERE g.id = ? AND g.clientId = ? AND g.resource = ? AND g.revoked IS NULL AND g.expires > ?')
+      .get(grantId, clientId, resource, now));
   }
 
   revokeGrant(id: string, now: number) {

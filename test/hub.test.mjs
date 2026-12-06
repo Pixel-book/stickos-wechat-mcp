@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { decodeJwt } from 'jose';
 import { credentialDirectory, hubSchema, readSecretFile, writeNewPrivateFile } from '../dist/config.js';
 import {
   base32Encode, hashMasterPassword, matchedTotpSteps, newRecoveryCode, newToken,
@@ -165,12 +166,14 @@ test('a release verifies the existing WeChat binding before creating temporary O
   assert.deepEqual((await readdir(directory)).sort(), ['auth.json', 'hub.json', 'native.token', 'vault', 'vault.key']);
 });
 
-async function fixture(t, { diagnosticsMs } = {}) {
+async function fixture(t, { diagnosticsMs, managed = false } = {}) {
   const temporaryBase = resolve(tmpdir());
   const directory = await mkdtemp(join(temporaryBase, 'mcp-hub-test-'));
   const daemonToken = newToken();
   const tokenFile = join(directory, 'wx.token');
   writeNewPrivateFile(tokenFile, daemonToken + '\n');
+  const management = managed ? { keyFile: join(directory, 'vault.key'), dataDir: join(directory, 'vault') } : undefined;
+  if (management) writeNewPrivateFile(management.keyFile, newToken());
   const calls = [];
   const receipts = new Map();
   const daemon = createServer(async (req, res) => {
@@ -211,7 +214,7 @@ async function fixture(t, { diagnosticsMs } = {}) {
     publicOrigin, port: server.address().port, corsOrigins: ['https://client.example'],
     ...(diagnosticsMs === undefined ? {} : { clientDiagnosticsUntil: new Date(now + diagnosticsMs).toISOString() }),
     statePath: join(directory, 'state.db'),
-    wechat: { accountId: 'isolated-test', tokenFile, endpoint: wx + '/v1' },
+    wechat: { accountId: 'isolated-test', tokenFile, endpoint: wx + '/v1', management },
     upstreams: [
       { name: 'yorozuya', label: '万事屋 v2', endpoint: upstream + '/mcp', scope: 'yorozuya:workbench', bearerTokenFile: tokenFile },
       { name: 'zuoyebang', label: '作业帮', endpoint: upstream + '/mcp', scope: 'zuoyebang:search', bearerTokenFile: tokenFile },
@@ -241,7 +244,8 @@ async function fixture(t, { diagnosticsMs } = {}) {
   const fetchPath = (path, options) => fetch(url(path), options);
   const totp = () => totpAtStep(secret, Math.floor(now / 30_000));
   const wrongTotp = () => ['000000', '111111', '222222', '333333'].find((code) => !matchedTotpSteps(secret, code, now).length);
-  return { url, fetchPath, totp, wrongTotp, next, recovery, calls, receipts, daemonToken, getUpstreamAuth: () => upstreamAuth };
+  return { url, fetchPath, totp, wrongTotp, next, recovery, calls, receipts, daemonToken, state: hub.state, now: () => now,
+    getUpstreamAuth: () => upstreamAuth };
 }
 
 const redirectUri = 'http://127.0.0.1:18290/callback';
@@ -281,6 +285,7 @@ function authorize(f, flow, code = f.totp(), options = {}) {
   const { factor = 'totp', cookie = flow.cookie, allowSend = true, origin = f.url('') } = options;
   const fields = { interaction: flow.interaction, factor, credential: code, action: 'approve' };
   if (allowSend) fields.allow_send = 'yes';
+  if (options.clientConfirmation) fields.allow_client_confirmation = 'yes';
   return f.fetchPath(flow.oauthBase + '/authorize', {
     method: 'POST', headers: { ...form, Origin: origin, ...(cookie ? { Cookie: cookie } : {}) }, redirect: 'manual',
     body: new URLSearchParams(fields),
@@ -493,6 +498,36 @@ test('Google-shaped confidential OAuth keeps the WeChat resource separate from q
   const wechat = await mcp(t, flow.resource, tokens.access_token);
   assert.ok((await wechat.listTools()).tools.some(tool => tool.name === 'wechat_get_messages'));
   assert.equal((await f.fetchPath('/zuoyebang/mcp', { headers: { Authorization: 'Bearer ' + tokens.access_token } })).status, 401);
+});
+
+test('delegating single-message confirmation requires separate owner consent for this client and WeChat grant', async (t) => {
+  const f = await fixture(t, { managed: true });
+  const grantId = result => decodeJwt(result.tokens.access_token).sid;
+  const mayConfirm = (result, client = result.flow.client.client_id, resource = result.flow.resource, now = f.now()) =>
+    f.state.clientMayConfirmSend(grantId(result), client, resource, now);
+  const original = await issue(f);
+  assert.match(original.flow.html, /<input type="checkbox" name="allow_client_confirmation" value="yes">/);
+  assert.ok(!mayConfirm(original));
+  const options = { client: original.flow.client, clientConfirmation: true };
+  for (const fields of [{ allowSend: false }, { scope: 'wechat:read' }, { service: 'zuoyebang' }]) {
+    f.next(60_000);
+    const denied = await issue(f, { ...options, ...fields });
+    assert.ok(!mayConfirm(denied));
+    if (fields.allowSend !== false) assert.doesNotMatch(denied.flow.html, /name="allow_client_confirmation"/);
+    assert.ok(!denied.tokens.scope.includes('wechat:send'));
+  }
+  f.next(60_000);
+  const approved = await issue(f, options);
+  assert.ok(mayConfirm(approved));
+  assert.ok(!mayConfirm(original));
+  assert.ok(!mayConfirm(approved, 'different-client'));
+  assert.ok(!mayConfirm(approved, approved.flow.client.client_id, f.url('/zuoyebang/mcp')));
+  assert.ok(!mayConfirm(approved, approved.flow.client.client_id, approved.flow.resource,
+    f.state.getGrant(grantId(approved)).expires));
+  const revoked = await f.fetchPath('/oauth/revoke', { method: 'POST', headers: form,
+    body: new URLSearchParams({ token: approved.tokens.access_token, client_id: approved.flow.client.client_id }) });
+  assert.equal(revoked.status, 200);
+  assert.ok(!mayConfirm(approved));
 });
 
 test('WeChat discovery publishes one resource issuer and binds codes and token rotation to it', async (t) => {

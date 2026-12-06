@@ -73,7 +73,7 @@ function browserId(req: Request): string | undefined {
 
 function consentPage(
   res: Response, id: string, request: Interaction, client: OAuthClient, resource: Resource,
-  path: string, requireMaster: boolean, status = 200, message = '',
+  path: string, requireMaster: boolean, offerClientConfirmation: boolean, status = 200, message = '',
 ) {
   const { redirectUri, scope } = request;
   const callback = new URL(redirectUri);
@@ -88,6 +88,9 @@ function consentPage(
   const passwordInput = requireMaster ? '<label for="master">主口令</label><input id="master" name="master" type="password" autocomplete="current-password" maxlength="100">' : '';
   const sendPermission = sendScope && parts(scope).includes(sendScope)
     ? '<label class="check"><input type="checkbox" name="allow_send" value="yes">允许此客户端按会话白名单的权限发送微信消息</label>' : '';
+  const clientConfirmation = offerClientConfirmation
+    ? '<label class="check"><input type="checkbox" name="allow_client_confirmation" value="yes">信任此客户端接收我的「确认发送」并批准当前一条普通文字消息</label>'
+      + '<p>请只勾选你信任的客户端。StickOS 会依照它提交的本人确认发送，即使收件人尚未设置发送权限。明确禁止发送的会话仍会拦截。</p>' : '';
   const feedback = message ? '<p class="feedback" role="alert">' + escape(message) + '</p>' : '';
   res.status(status).type('html').send([
     '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">',
@@ -106,7 +109,7 @@ function consentPage(
     '<label for="factor">验证方式</label><select id="factor" name="factor"><option value="totp">6 位动态验证码</option>',
     '<option value="recovery">一次性恢复码</option></select>',
     '<label for="credential">验证码或恢复码</label><input id="credential" name="credential" type="password" autocomplete="one-time-code" maxlength="45" autofocus>',
-    passwordInput, sendPermission,
+    passwordInput, sendPermission, clientConfirmation,
     '<button class="primary" name="action" value="approve">确认授权</button>',
     '<button name="action" value="deny" formnovalidate>拒绝</button></form></main></html>',
   ].join(''));
@@ -248,6 +251,11 @@ export class OAuth {
     return matching.length === 1 ? matching[0] : undefined;
   }
 
+  private offersClientConfirmation(resource: Resource, scope: string): boolean {
+    const sendScope = resource.wechat?.sendScope;
+    return Boolean(this.hub.wechat?.management && resource.path === '/wechat/mcp' && sendScope && parts(scope).includes(sendScope));
+  }
+
   private async startAuthorization(req: Request, res: Response, issuer: Issuer) {
     consentHeaders(res);
     const query = req.query;
@@ -284,7 +292,8 @@ export class OAuth {
     res.cookie(browserCookie, browser, { httpOnly: true, sameSite: 'lax', secure: this.hub.publicOrigin.startsWith('https:'),
       maxAge: 10 * 60_000, path: req.path });
     this.state.storeInteraction(authorizationKey(interactionId, issuer), interaction);
-    return consentPage(res, interactionId, interaction, client, resource, req.path, this.auth.requireMasterPassword);
+    return consentPage(res, interactionId, interaction, client, resource, req.path, this.auth.requireMasterPassword,
+      this.offersClientConfirmation(resource, interaction.scope));
   }
 
   private async confirmAuthorization(req: Request, res: Response, issuer: Issuer) {
@@ -295,7 +304,7 @@ export class OAuth {
     const browser = browserId(req);
     const action = field(form, 'action');
     if (!id || !tokenIdPattern.test(id) || !browser || !['approve', 'deny'].includes(action ?? '')
-      || duplicateFields(form, ['interaction', 'action', 'factor', 'credential', 'master', 'allow_send'])) {
+      || duplicateFields(form, ['interaction', 'action', 'factor', 'credential', 'master', 'allow_send', 'allow_client_confirmation'])) {
       return oauthError(res, 'invalid_request');
     }
     const interactionId = authorizationKey(id, issuer);
@@ -304,6 +313,7 @@ export class OAuth {
     const client = await this.clients.get(interaction.clientId);
     const resource = this.byUrl.get(interaction.resource);
     if (!client || !resource || !validateRedirect(client, interaction.redirectUri)) return oauthError(res, 'invalid_request');
+    const offerClientConfirmation = this.offersClientConfirmation(resource, interaction.scope);
     if (action === 'deny') {
       if (!this.state.transaction(() => {
         if (!this.state.getInteraction(interactionId, this.now())) return false;
@@ -317,7 +327,8 @@ export class OAuth {
     const retry = (until: number) => {
       const remaining = Math.max(1, Math.ceil((until - this.now()) / 1000));
       res.set('Retry-After', String(remaining));
-      return consentPage(res, id, interaction, client, resource, req.path, this.auth.requireMasterPassword, 429, '失败次数过多，请稍后再试。');
+      return consentPage(res, id, interaction, client, resource, req.path, this.auth.requireMasterPassword,
+        offerClientConfirmation, 429, '失败次数过多，请稍后再试。');
     };
     if (lockedUntil > this.now()) return retry(lockedUntil);
 
@@ -342,13 +353,17 @@ export class OAuth {
       const sendScope = resource.wechat?.sendScope;
       authorization.scope = parts(authorization.scope).filter((scope) => resource.scopes.includes(scope)
         && (scope !== sendScope || field(form, 'allow_send') === 'yes')).join(' ');
+      if (offerClientConfirmation && field(form, 'allow_send') === 'yes' && field(form, 'allow_client_confirmation') === 'yes') {
+        authorization.clientSendConfirmation = true;
+      }
       this.state.storeCode(authorizationKey(authorizationCode, issuer), authorization, now + 120_000);
       return { authorizationCode };
     });
     if (result.expired) return oauthError(res, 'invalid_request');
     if (result.locked) return retry(result.locked);
     if (!result.authorizationCode) {
-      return consentPage(res, id, interaction, client, resource, req.path, this.auth.requireMasterPassword, 401, '验证码错误、已失效或已使用。');
+      return consentPage(res, id, interaction, client, resource, req.path, this.auth.requireMasterPassword,
+        offerClientConfirmation, 401, '验证码错误、已失效或已使用。');
     }
     return callback(interaction, issuer.url, { code: result.authorizationCode }, res);
   }
@@ -411,7 +426,7 @@ export class OAuth {
         const grant = { id: newToken(), clientId: client.id, resource: access.resource, scope,
           expires: now + (rotationId ? refreshLifetime : accessLifetime * 1000), revoked: null };
         this.state.removeCode(codeHash);
-        this.state.storeGrant(grant);
+        this.state.storeGrant(grant, access.clientSendConfirmation === true && this.offersClientConfirmation(allowed, scope));
         if (rotationId) this.state.storeRefresh(rotationId, grant.id);
         return grant;
       });

@@ -985,7 +985,7 @@ export function createWechatPortal(config: HubConfig, auth: AuthConfig, core: St
     const policy = policyFields(session);
     const policyOpen = showPolicy || [feedback.policy_saved, feedback.direct_granted, feedback.direct_revoked].includes(notice ?? '');
     const rules = '<details id="policy"' + (policyOpen ? ' open' : '') + '><summary>会话白名单</summary>'
-      + (account === accounts.primary ? '<p>ChatGPT 可对未设置权限的收件人申请单条普通文本。核对聊天卡片后，点「确认发送」只发这一条。</p>' : '')
+      + (account === accounts.primary ? '<p>ChatGPT 和你信任的文字客户端可对未设置权限的收件人申请单条普通文本。核对收件人和正文后，回复「确认发送」只发这一条。ChatGPT 请在卡片内输入或点同名按钮。</p>' : '')
       + '<p>长期授权允许该会话直接发送普通文本。选择禁止发送或撤销全部会阻止新申请，并作废待审批草稿。</p>'
       + policySearch(session) + '<details><summary>手动输入会话 ID</summary><form method="post" action="' + path + '/policy">' + policy
       + '<label>会话 ID<input name="chatId" maxlength="256" required></label>'

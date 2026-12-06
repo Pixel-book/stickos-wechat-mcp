@@ -147,7 +147,7 @@ export interface SendDraft {
   grantId: string;
   idempotencyKey: string;
   direct?: true;
-  chatReview?: { label: string; sendId: string | null };
+  chatReview?: { label: string; sendId: string | null; surface?: 'chat_card' | 'client_reply' | 'mcp_input' };
   nativeKeyScope?: 'grant';
   payload?: SendPayload;
   recipientKey?: string;
