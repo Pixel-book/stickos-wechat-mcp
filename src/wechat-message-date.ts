@@ -4,6 +4,7 @@ export interface MessageDay {
   date: string;
   timeZone: string;
   startsAt?: number;
+  endsAt?: number;
   includes(timestamp: number): boolean;
 }
 
@@ -26,7 +27,9 @@ export function resolveMessageDay(value: string, timeZone: string, now: number):
   };
   const date = value === 'today' ? dateAt(now) : value;
   const canonicalZone = formatter.resolvedOptions().timeZone;
-  const first = Temporal.PlainDate.from(date).toZonedDateTime(canonicalZone).epochMilliseconds;
+  const plain = Temporal.PlainDate.from(date);
+  const first = plain.toZonedDateTime(canonicalZone).epochMilliseconds;
   return { date, timeZone: canonicalZone, startsAt: dateAt(first) === date ? first : undefined,
+    endsAt: plain.add({ days: 1 }).toZonedDateTime(canonicalZone).epochMilliseconds,
     includes: timestamp => Number.isFinite(timestamp) && dateAt(timestamp) === date };
 }

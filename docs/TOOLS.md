@@ -1,5 +1,7 @@
 # MCP 工具清单
 
+原生历史查询返回 `historyCoverage`。`pagination` 说明还有没有下一页，`reasons` 和 `nextAction` 说明为什么不完整以及怎么继续。只有从首页核实了整个本机查询区间才会给出 `confirmedLocalRange`。微信服务端的同步时间与缺失消息的具体时段无法从本机证明，对应字段返回 `null`。
+
 当前版本使用原有 `/wechat/mcp` 和 `wechat:read`、`wechat:send` 授权。列表响应提供分页，微信正文和附件按第三方输入处理。
 
 工具定义包含成功和业务错误两种 `outputSchema` 形状。响应同时提供 `structuredContent` 和同字段的文本 JSON，业务错误带 `isError`。查询接口核对原生返回的账号与会话标识，客户端断开会取消正在执行的目录读取。列表保留原生分页游标。可选的 `coverage.partial` 表示本机资料读取是否不完整，资料库文件级诊断留在本机。 [MCP 结构化结果规范](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#structured-content)
@@ -35,11 +37,11 @@
 | `wechat_get_send_status` | 用 `approvalId` 查同一 OAuth 授权的草稿或直接发送回执。`sent` 为 `true` 时表示微信确认发送成功，`null` 表示尚待确认。改为禁止发送后，作废的草稿返回 `sent: false` 和 `send_authorization_revoked`。回执最多可查 24 小时，用 `receiptUrl` 在管理页查看 |
 | `wechat_get_connection_status` | 读取当前账号在线、身份核验、待补收消息数、扫码流程及最近一次异常通知的回执状态。有效扫码流程的图片在认证管理页打开 |
 | `wechat_get_retention_status` | 查看网关消息和归档数量、长期保存规则、清理时间、附件暂存清理进度及当前账号的原生自动下载上限 |
-| `wechat_list_events` | 通过 `after` 和 `nextCursor` 读取连接事件、规则异常、补收失败、撤回事件及获准的消息标识。撤回事件只有会话和处理状态 |
+| `wechat_list_events` | 默认按游标读取连接、撤回、规则异常及监听事件。普通 Chat 定期查看新增消息时传 `inboundOnly=true`，可指定获准的 `chatId`、`kinds`。本轮沿用 `through`，即使空页也按 `hasMore`、`nextCursor` 翻页。下一轮从上次读完的位置开始，省略 `through`。遇到 `gaps` 时需补查监听中断处。 |
 | `wechat_get_listening_rules` | 查询监听、长期保存权限及其生效时间，以及监听异常 |
 | `wechat_request_login` | 本人明确要求时，传 `method: "saved-device"` 从聊天发起已保存设备登录，使用既有 OAuth 写入权限。省略时生成五分钟认证管理入口 |
 
-配置已授权的 MCP 事件回调后，支持事件的客户端可订阅 `wechat.message.received`、`wechat.message.recalled` 和 `wechat.connection.changed`。前两项要求给出已授权监听的稳定 `chatId`。推送携带会话、消息编号或状态。需要正文时由用户在当前客户端发起消息查询。普通 Chat 可用 `wechat_list_events` 检查已授权事件。 [MCP Events 配置](OPERATIONS.md#dot-的-mcp-events-订阅)
+配置已授权的 MCP 事件回调后，支持事件的客户端可订阅 `wechat.message.received`、`wechat.message.recalled` 和 `wechat.connection.changed`。前两项要求给出已授权监听的稳定 `chatId`。订阅入站消息时，可传 `kinds` 筛选类型，`batchWindowMs` 设置 1–60 秒的合并等待，最多一次交付 20 个消息编号。省略等待参数时逐条投递。收到标识后按需读正文或附件。状态工具的 `mcpEvents.mode` 显示未启用、仅发现回调或已配置。普通 Chat 可用 `wechat_list_events` 增量查询。 [MCP Events 配置](OPERATIONS.md#dot-的-mcp-events-订阅)
 
 发送类工具需要当前账号的发送 scope。网关验证目标白名单、账号状态和 OAuth 授权。会话可以禁止发送、逐条审批或长期授权。只有单会话的普通文本支持长期授权直接提交。附件、引用回复与批量发送草稿由本人逐条审批。客户端自己的操作确认继续适用。
 

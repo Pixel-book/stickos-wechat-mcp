@@ -384,6 +384,28 @@ test('temporary client diagnostics trace OAuth and MCP negotiation and redact re
   assert.deepEqual(entries(), seen);
 });
 
+test('scoped OAuth diagnostics classify the routed service and redact rejected targets', async (t) => {
+  const log = t.mock.method(console, 'info', () => {});
+  const f = await fixture(t, { diagnosticsMs: 3000 });
+  const issuer = '/oauth/wechat';
+  for (const path of ['/.well-known/oauth-authorization-server' + issuer, issuer + '/.well-known/oauth-authorization-server']) {
+    assert.equal((await f.fetchPath(path)).status, 200);
+  }
+  await f.fetchPath(issuer + '/register', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  await f.fetchPath(issuer + '/authorize?resource=private-rejected-resource');
+  await f.fetchPath(issuer + '/token', { method: 'POST', body: new URLSearchParams({
+    grant_type: 'refresh_token', refresh_token: 'private-refresh-value', resource: 'private-rejected-resource',
+  }) });
+  await f.fetchPath(issuer + '/revoke', { method: 'POST', body: new URLSearchParams({ token: 'private-revocation-value' }) });
+  const entries = log.mock.calls.map(call => JSON.parse(call.arguments[0])).filter(entry => entry.event === 'client_diagnostic');
+  assert.deepEqual(entries.map(entry => entry.stage), ['issuer_metadata', 'issuer_metadata', 'register', 'authorize', 'token', 'revoke']);
+  assert.ok(entries.every(entry => entry.resource === 'wechat'));
+  assert.equal(entries[3].target, 'other');
+  assert.equal(entries[4].target, 'other');
+  assert.equal(entries[4].grant, 'refresh_token');
+  assert.doesNotMatch(JSON.stringify(entries), /private-/);
+});
+
 test('all resources challenge without a bearer and publish exact resource metadata', async (t) => {
   const f = await fixture(t);
   for (const service of Object.keys(resourceInfo)) {

@@ -438,6 +438,10 @@ try {
   const compact = await tool('wechat_search_messages', { keyword: 'stickos-release-check-no-match-f25b9a', limit: 1, compact: true });
   assert.equal(compact.compact, true);
   assert.deepEqual(compact.items, []);
+  assert.equal(compact.historyCoverage.pagination, 'exhausted');
+  assert.ok(compact.historyCoverage.pagesScanned >= 1);
+  assert.equal(compact.historyCoverage.remoteSyncedThrough, null);
+  assert.ok(Number.isSafeInteger(compact.historyCoverage.listenedEventsAfter));
   const archive = await tool('wechat_search_messages', { source: 'retained', keyword: 'stickos-release-check-no-match-f25b9a', limit: 1 });
   assert.deepEqual(archive.items, []);
   assert.equal(archive.scope, 'retained_wechat_archive');
@@ -467,6 +471,11 @@ try {
   assert.equal(retention.nativeAutoDownloadMaxBytes, await gateway.wechatAccounts.primary.api.autoDownloadLimit());
   const eventCursor = Number.MAX_SAFE_INTEGER;
   assert.deepEqual(await tool('wechat_list_events', { after: eventCursor, limit: 1 }), { items: [], nextCursor: eventCursor });
+  assert.deepEqual(await tool('wechat_list_events', { after: eventCursor, limit: 1, inboundOnly: true }), {
+    items: [], nextCursor: eventCursor, through: eventCursor, hasMore: false,
+  });
+  assert.equal(status.mcpEvents.ordinaryChatTool, 'wechat_list_events');
+  assert.equal(status.mcpEvents.active, 0);
   assert.equal(retention.messages, 0);
   assert.equal(retention.retainedMessages, 0);
   assert.deepEqual(retention.stagingUploads, { pending: 0, overdue: 0, unconfirmed: 0, lastUnconfirmedAt: null });

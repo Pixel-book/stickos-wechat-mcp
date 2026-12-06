@@ -153,6 +153,7 @@ async function fixture(t, { remote, upstreams, eventWebhooks, eventPost } = {}) 
     if (/^\/threads\/.+\/messages$/.test(route) || route === '/messages') {
       calls.reads.push(route);
       await calls.onHistoryPage?.(route, url.searchParams);
+      if (calls.historyError) return responseJson(res, calls.historyError.status, { error: { code: calls.historyError.code } });
       const thread = /^\/threads\/(.+)\/messages$/.exec(route)?.[1];
       const keyword = url.searchParams.get('query');
       const matched = id === a.id ? [...rows.values()].filter(row => (!thread || row.threadId === thread)
@@ -2227,6 +2228,79 @@ test('calendar day searches preserve Shanghai midnight, sender scope and date ac
   assert.equal(resolveMessageDay('2011-12-30', 'Pacific/Apia', f.now()).startsAt, undefined);
 });
 
+test('native search distinguishes local database coverage from the end of a time window', async (t) => {
+  const f = await fixture(t);
+  const call = await oauth(t, f, 'wechat:read');
+  const from = new Date(f.now() - 600_000).toISOString();
+  const to = new Date(f.now()).toISOString();
+  const before = new Date(Date.parse(from) - 1000).toISOString();
+  const row = (id, createdAt) => f.sample(id, f.group, { accountId: f.accountA.id, version: 'synthetic-view', createdAt });
+  const raw = { sourceGeneration: 'synthetic-view', asOfEventCursor: '9999',
+    coverage: { partial: true, databases: [
+      { relativePath: 'private-synthetic-database', state: 'key_unavailable' }, { state: 'readable' }] },
+    items: [row('right-open', to), row('same-a', from), row('same-b', from), row('too-old', before)],
+    nextCursor: 'much-older' };
+  f.calls.messagePages = new Map([['', raw]]);
+  for (const chatId of [f.group, undefined]) {
+    const response = await call('wechat_search_messages', { chatId, from, to, chronological: true, compact: true });
+    assert.deepEqual(response.items.map(item => item.id).sort(), ['same-a', 'same-b']);
+    assert.equal(response.nextCursor, null);
+    assert.deepEqual(response.coverage, { partial: true });
+    assert.equal(response.historyCoverage.pagination, 'range_start_reached');
+    assert.deepEqual(response.historyCoverage.reasons, ['local_database_key_unavailable']);
+    assert.equal(response.historyCoverage.confirmedLocalRange, null);
+    assert.equal(response.historyCoverage.remoteSyncedThrough, null);
+    assert.equal(typeof response.historyCoverage.listenedEventsAfter, 'number');
+    assert.doesNotMatch(JSON.stringify(response.historyCoverage), /private-synthetic|9999|synthetic-view/);
+  }
+  Object.assign(raw, { coverage: { partial: false }, items: [], nextCursor: null });
+  const empty = await call('wechat_search_messages', { chatId: f.group, from, to });
+  assert.equal(empty.historyCoverage.pagination, 'exhausted');
+  assert.deepEqual(empty.historyCoverage.confirmedLocalRange, { from, to });
+  assert.deepEqual(empty.historyCoverage.reasons, []);
+  const future = new Date(f.now() + 3600_000).toISOString();
+  assert.deepEqual((await call('wechat_search_messages', { from, to: future })).historyCoverage.confirmedLocalRange,
+    { from, to });
+  Object.assign(raw, { coverage: { partial: true } });
+  const incomplete = await call('wechat_search_messages', { from, to });
+  assert.equal(incomplete.historyCoverage.pagination, 'exhausted');
+  assert.equal(incomplete.historyCoverage.confirmedLocalRange, null);
+  assert.deepEqual(incomplete.historyCoverage.reasons, ['local_database_partial']);
+});
+
+test('history checkpoint precedes concurrent events and changed native snapshots require a fresh query', async (t) => {
+  const f = await fixture(t);
+  const call = await oauth(t, f, 'wechat:read');
+  const before = f.primary.vault.latestEventCursor();
+  f.calls.messagePages = new Map([
+    ['', { items: [], nextCursor: 'snapshot-b', sourceGeneration: 'a', coverage: { partial: false } }],
+    ['snapshot-b', { items: [], nextCursor: null, sourceGeneration: 'b', coverage: { partial: false } }],
+  ]);
+  f.calls.onHistoryPage = () => f.primary.vault.addEvent('concurrent-state-fixture',
+    { kind: 'connection', state: 'online', time: f.now() }, f.now());
+  const result = await call('wechat_search_messages', { chatId: f.group });
+  assert.equal(result.historyCoverage.listenedEventsAfter, before);
+  assert.ok(f.primary.vault.latestEventCursor() > before);
+  assert.equal(result.historyCoverage.nextAction, 'restart_query');
+  assert.deepEqual(result.historyCoverage.reasons, ['snapshot_changed']);
+  assert.equal(result.coverage.partial, true);
+  assert.equal(result.historyCoverage.confirmedLocalRange, null);
+  const events = await call('wechat_list_events', { after: before });
+  assert.ok(events.items.some(event => event.kind === 'connection' && event.state === 'online'));
+});
+
+test('native history reports storage and permission failures separately from invalid continuations', async (t) => {
+  const f = await fixture(t);
+  const call = await oauth(t, f, 'wechat:read');
+  for (const [status, code, expected] of [[409, 'profile_unavailable', 'native_profile_unavailable'],
+    [409, 'profile_keys_unavailable', 'native_profile_keys_unavailable'], [403, 'denied', 'native_read_denied'],
+    [409, 'cursor_expired', 'pagination_cursor_expired'], [400, 'invalid_cursor', 'invalid_pagination_cursor']]) {
+    f.calls.historyError = { status, code };
+    const result = await call('wechat_search_messages', { cursor: 'synthetic-continuation' });
+    assert.equal(result.error, expected);
+  }
+});
+
 test('dated native history stops after crossing midnight in the original ordered snapshot', async (t) => {
   const f = await fixture(t);
   const call = await oauth(t, f, 'wechat:read');
@@ -2274,6 +2348,8 @@ test('dated native history stops after crossing midnight in the original ordered
   const repeated = await call('wechat_get_messages', tailRequest);
   assert.equal(repeated.nextCursor, null);
   assert.deepEqual(repeated.coverage, { partial: true });
+  assert.equal(repeated.historyCoverage.pagination, 'cursor_cycle');
+  assert.equal(repeated.historyCoverage.nextAction, 'restart_query');
 });
 
 test('small dated history pages seek past newer messages and disclose a bounded scan', async (t) => {
@@ -2300,6 +2376,8 @@ test('small dated history pages seek past newer messages and disclose a bounded 
   const limited = await call('wechat_get_messages', smallQuery);
   assert.deepEqual(limited.items, []);
   assert.deepEqual(limited.coverage, { partial: true });
+  assert.ok(limited.historyCoverage.reasons.includes('scan_page_limit'));
+  assert.equal(limited.historyCoverage.nextAction, 'continue_cursor');
   assert.equal(limited.nextCursor, cursor(12));
   const resumed = await call('wechat_get_messages', { ...smallQuery, cursor: limited.nextCursor });
   assert.deepEqual(resumed.items.map(item => item.id), [desired.id]);
@@ -2319,6 +2397,7 @@ test('small dated history pages seek past newer messages and disclose a bounded 
   const timedOut = await call('wechat_get_messages', query);
   assert.deepEqual(timedOut.items, []);
   assert.deepEqual(timedOut.coverage, { partial: true });
+  assert.ok(timedOut.historyCoverage.reasons.includes('scan_deadline'));
   assert.equal(timedOut.nextCursor, cursor(1));
   deadline = new AbortController();
   f.calls.onHistoryPage = undefined;
@@ -5532,7 +5611,11 @@ test('MCP publishes result schemas and excludes mismatched account and chat reco
   const wrongChat = f.sample('wrong-thread', 'filehelper', { body: marker });
   const wrongAccount = f.sample('wrong-account', f.group, { accountId: f.accountB.id, body: marker });
   f.calls.messagePages = new Map([['', { ...storage, items: [{ ...correct, ...dbRow }, wrongChat, wrongAccount], nextCursor: 'history-next' }]]);
-  assert.deepEqual(await call('wechat_get_messages', { chatId: f.group }), { items: [{ ...correct,
+  const { historyCoverage, ...history } = await call('wechat_get_messages', { chatId: f.group });
+  assert.equal(historyCoverage.pagination, 'more');
+  assert.deepEqual(historyCoverage.reasons, ['local_database_partial']);
+  assert.doesNotMatch(JSON.stringify(historyCoverage), /private-revision|private\.db|321/);
+  assert.deepEqual(history, { items: [{ ...correct,
     content: { kind: 'text', untrusted: true, native: { type: 1, subtype: null }, status: 'ready' } }],
     nextCursor: 'history-next', coverage: { partial: true } });
   f.calls.messagePages.get('').threadId = 'filehelper';
@@ -5622,6 +5705,89 @@ test('the retention tool and management page report the verified account’s nat
   const offline = await primary('wechat_get_retention_status');
   assert.equal(offline.nativeAutoDownloadMaxBytes, null);
   assert.equal(offline.shortTermDays, 7);
+});
+
+test('inbound event cursor pins the upper bound, filters authorized messages, and resumes after empty pages', async (t) => {
+  const f = await fixture(t);
+  const call = await oauth(t, f, 'wechat:read');
+  const status = await call('wechat_get_connection_status');
+  assert.deepEqual(status.mcpEvents, { mode: 'disabled', active: 0, ordinaryChatTool: 'wechat_list_events' });
+  const vault = f.primary.vault;
+  vault.setPermissions(f.group, { listen: true, retain: false, send: false }, f.now());
+  const start = vault.latestEventCursor();
+  const add = async (id, type, direction = 'incoming', chat = f.group) => {
+    f.advance(100);
+    f.addEvent(f.sample(id, chat, { type, direction }));
+    await f.primary.pollOnce();
+  };
+  await add('system-event', 10000);
+  await add('image-event', 3);
+  await add('outgoing-event', 1, 'outgoing');
+  await add('unapproved-event', 1, 'incoming', 'other-room');
+  await add('text-event', 1);
+  const query = { after: start, inboundOnly: true, chatId: f.group, kinds: ['text'], limit: 1 };
+  let page = await call('wechat_list_events', query);
+  assert.deepEqual(page.items, []);
+  assert.equal(page.hasMore, true);
+  const through = page.through;
+  await add('late-text-event', 1);
+  const ids = [];
+  while (page.hasMore) {
+    const previous = page.nextCursor;
+    page = await call('wechat_list_events', { ...query, after: previous, through });
+    assert.ok(page.nextCursor > previous && page.nextCursor <= through);
+    ids.push(...page.items.map(item => item.messageId));
+  }
+  assert.deepEqual(ids, ['text-event']);
+  assert.deepEqual((await call('wechat_list_events', { ...query, after: through })).items.map(i => i.messageId), ['late-text-event']);
+  const all = await call('wechat_list_events', { after: start, inboundOnly: true, limit: 50 });
+  assert.deepEqual(all.items.map(i => [i.messageId, i.messageKind]), [['image-event', 'image'], ['text-event', 'text'], ['late-text-event', 'text']]);
+  vault.setPermissions(f.group, { listen: false, retain: false, send: false }, f.now());
+  assert.deepEqual((await call('wechat_list_events', { after: start, inboundOnly: true })).items, []);
+});
+
+test('message webhook coalesces only matching inbound events and replays the pinned batch after restart', async (t) => {
+  const origin = 'https://events.example.test';
+  const posts = [];
+  const f = await fixture(t, { eventWebhooks: { callbackOrigins: [origin] }, eventPost: async (_url, body, _headers, permitted) => {
+    assert.ok(permitted());
+    const event = JSON.parse(body);
+    if (event.type === 'verification') return { status: 200, body: JSON.stringify({ challenge: event.challenge }) };
+    posts.push(body);
+    return { status: posts.length === 1 ? 503 : 204, body: '' };
+  } });
+  const { rpc } = await oauth(t, f, 'wechat:read');
+  f.primary.vault.setPermissions(f.group, { listen: true, retain: false, send: false }, f.now());
+  const selection = { name: 'wechat.message.received', arguments: { chatId: f.group, kinds: ['text'], batchWindowMs: 3000 } };
+  const delivery = { mode: 'webhook', url: origin + '/updates' };
+  const result = await rpc('events/subscribe', { ...selection, delivery: { ...delivery, secret: 'whsec_' + Buffer.alloc(32, 7).toString('base64') } });
+  assert.ok(result.result.id);
+  const wait = async predicate => {
+    const deadline = Date.now() + 8000;
+    while (!predicate() && Date.now() < deadline) await delay(35);
+    assert.ok(predicate());
+  };
+  f.addEvent(f.sample('text-one', f.group));
+  f.advance(2100);
+  await f.primary.pollOnce();
+  await wait(() => f.primary.vault.webhookSubscription(result.result.id)?.batchDueAt);
+  assert.deepEqual(posts, []);
+  f.addEvent(f.sample('image', f.group, { type: 3 }));
+  f.addEvent(f.sample('text-two', f.group));
+  await f.primary.pollOnce();
+  f.advance(3100);
+  f.addEvent(f.sample('outside-window', f.group));
+  await f.primary.pollOnce();
+  await wait(() => posts.length === 1);
+  assert.deepEqual(JSON.parse(posts[0]).data, { chatId: f.group, messageId: 'text-one', messageIds: ['text-one', 'text-two'] });
+  f.addEvent(f.sample('text-later', f.group));
+  await f.primary.pollOnce();
+  await f.restartHub();
+  f.advance(5100);
+  await wait(() => posts.length === 2);
+  assert.equal(posts[0], posts[1]);
+  assert.deepEqual((await rpc('events/unsubscribe', { ...selection, delivery })).result, {});
+  assert.deepEqual(f.primary.vault.webhookSubscriptions(), []);
 });
 
 test('MCP 2026-07-28 uses the existing OAuth resource, tool permissions, media and connection events', async (t) => {

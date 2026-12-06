@@ -1,6 +1,6 @@
 {
   "name": "stickos-mcp-hub",
-  "version": "0.3.98",
+  "version": "0.3.99",
   "private": true,
   "type": "module",
   "engines": {
@@ -11,7 +11,7 @@
     "start": "node dist/main.js",
     "auth:init": "node dist/auth-init.js",
     "wx:token": "node dist/wx-token.js",
-    "test": "npm run build && node --test",
+    "test": "npm run build && cd test && node --test",
     "test:native": "npm run build && node ops/verify-wechat-simulator.mjs",
     "gemini:connect": "node ops/connect-gemini-cli.mjs",
     "verify:live": "node ops/verify-live.mjs"

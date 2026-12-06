@@ -962,6 +962,8 @@ export function createWechatPortal(config: HubConfig, auth: AuthConfig, core: St
       ['外部通知', notificationLabels[current.notifications.state]]];
     const wechat = wechatByAccount.get(account.id);
     const eventStatus = wechat?.eventWebhooks?.status();
+    const modeLabel = !eventStatus ? '未启用' : eventStatus.mode === 'configured' ? '已配置回调' : '等待配置回调';
+    fields.push(['ChatGPT 事件推送', modeLabel], ['普通 Chat', '通过事件游标查询新增消息']);
     if (eventStatus) {
       const statusLabels = { accepted: '已受理', retrying: '等待重试', failed: '投递失败' };
       fields.push(['MCP 事件订阅', eventStatus.active + ' 条']);

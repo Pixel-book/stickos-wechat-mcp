@@ -10,6 +10,7 @@ import type { State } from './state.js';
 import { validNativeId } from './wechat-account.js';
 import type { WxAccount } from './wechat-account.js';
 import { postEventWebhook } from './wechat-event-transport.js';
+import { messageKinds } from './wechat-message-kind.js';
 import type { WebhookPost } from './wechat-event-transport.js';
 import type { LocalEvent, WxWebhookEvent, WxWebhookSubscription } from './wechat-vault.js';
 
@@ -20,8 +21,12 @@ const chatIdProperty = { type: 'string', description: '管理页已明确开启�
 const noArguments = { type: 'object', properties: {}, additionalProperties: false };
 const chatArguments = { ...noArguments, properties: { chatId: chatIdProperty }, required: ['chatId'] };
 const eventDefinitions = [
-  { name: eventNames[0], description: '已授权监听的会话在本机收到消息。通知含会话和消息编号。',
-    inputSchema: chatArguments, payloadSchema: { ...chatArguments, properties: { ...chatArguments.properties, messageId: { type: 'string' } },
+  { name: eventNames[0], description: '获准监听会话的入站消息，过滤系统提示。可按种类筛选，在短时间内合并最多 20 条。单条或首条编号为 messageId。',
+    inputSchema: { ...chatArguments, properties: { ...chatArguments.properties,
+      kinds: { type: 'array', items: { type: 'string', enum: messageKinds }, minItems: 1, maxItems: messageKinds.length },
+      batchWindowMs: { type: 'integer', minimum: 1000, maximum: 60000, description: '合并等待毫秒数；省略时逐条投递。' } } },
+    payloadSchema: { ...chatArguments, properties: { ...chatArguments.properties, messageId: { type: 'string' },
+      messageIds: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 20 } },
       required: ['chatId', 'messageId'] } },
   { name: eventNames[1], description: '已授权监听的会话收到撤回事件。通知含会话编号和撤回前副本是否可查。',
     inputSchema: chatArguments, payloadSchema: { ...chatArguments, properties: { ...chatArguments.properties, originalAvailable: { type: 'boolean' } },
@@ -32,7 +37,9 @@ const eventDefinitions = [
 ].map(event => ({ ...event, delivery: ['webhook'] }));
 
 const callbackSchema = z.object({ mode: z.literal('webhook'), url: z.string().max(2048) });
-const eventSelector = z.object({ name: z.enum(eventNames), arguments: z.strictObject({ chatId: chatIdSchema.optional() }).optional() });
+const eventSelector = z.object({ name: z.enum(eventNames), arguments: z.strictObject({ chatId: chatIdSchema.optional(),
+  kinds: z.array(z.enum(messageKinds)).min(1).max(messageKinds.length).optional(),
+  batchWindowMs: z.number().int().min(1000).max(60000).optional() }).optional() });
 const subscribeParams = eventSelector.extend({
   delivery: callbackSchema.extend({ secret: z.string().max(96) }),
   ttlMs: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).nullable().optional(),
@@ -116,8 +123,8 @@ export class WxEventWebhooks {
     server.setRequestHandler('events/subscribe', { params: subscribeParams }, (params, context) => this.subscribe(params, principal, context.mcpReq.signal));
     server.setRequestHandler('events/unsubscribe', { params: unsubscribeParams }, (params) => {
       const url = this.callback(params.delivery.url);
-      const chatId = this.chat(params);
-      const id = this.account.vault.webhookSubscriptionId(principal.grantId, params.name, chatId, url.href);
+      const { chatId, options } = this.selector(params);
+      const id = this.account.vault.webhookSubscriptionId(principal.grantId, params.name, chatId, url.href, options);
       this.verifying.get(id)?.abort();
       this.account.vault.removeWebhookSubscription(id);
       return {};
@@ -128,7 +135,8 @@ export class WxEventWebhooks {
     const subscriptions = this.account.vault.webhookSubscriptions().filter(item => this.eligible(item));
     const last = subscriptions.flatMap(item => item.lastDelivery ? [item.lastDelivery] : [])
       .sort((a, b) => b.time - a.time)[0];
-    return { active: subscriptions.length, ...(last ? { lastDelivery: last.state, time: new Date(last.time).toISOString() } : {}) };
+    return { mode: this.origins.size ? 'configured' as const : 'discovery_only' as const, active: subscriptions.length,
+      ...(last ? { lastDelivery: last.state, time: new Date(last.time).toISOString() } : {}) };
   }
 
   private callback(value: string) {
@@ -151,11 +159,15 @@ export class WxEventWebhooks {
       client: sha256(principal.clientId).slice(0, 12) }));
   }
 
-  private chat(selection: EventSelector) {
-    const chatId = selection.arguments?.chatId;
+  private selector(selection: EventSelector) {
+    const { chatId, kinds, batchWindowMs } = selection.arguments ?? {};
     const requiresChat = selection.name !== eventNames[2];
     if (requiresChat !== Boolean(chatId)) throw new ProtocolError(INVALID_PARAMS, '消息事件需要 chatId。连接事件无需会话。');
-    return chatId;
+    if ((kinds || batchWindowMs) && selection.name !== eventNames[0]) {
+      throw new ProtocolError(INVALID_PARAMS, '种类筛选和短窗合并仅适用于入站消息。');
+    }
+    const options = kinds || batchWindowMs ? { kinds: kinds && [...new Set(kinds)].sort(), batchWindowMs } : undefined;
+    return { chatId, options };
   }
 
   private grant(id: string) {
@@ -179,7 +191,7 @@ export class WxEventWebhooks {
   private async subscribe(params: Subscribe, principal: Principal, signal: AbortSignal) {
     const url = this.callback(params.delivery.url);
     if (this.origins.size && !this.origins.has(url.origin)) throw callbackError('origin_not_allowed');
-    const chatId = this.chat(params);
+    const { chatId, options } = this.selector(params);
     const secret = params.delivery.secret;
     if (!signingKey(secret)) throw new ProtocolError(INVALID_PARAMS, '回调签名密钥格式不正确。');
     const now = this.now();
@@ -193,7 +205,7 @@ export class WxEventWebhooks {
       if (params.name === eventNames[2]) this.observeOrigin(url, principal, now);
       throw callbackError('origin_not_allowed');
     }
-    const id = vault.webhookSubscriptionId(grant.id, params.name, chatId, url.href);
+    const id = vault.webhookSubscriptionId(grant.id, params.name, chatId, url.href, options);
     const current = vault.webhookSubscription(id);
     const previous = current && this.eligible(current) ? current : undefined;
     const active = vault.webhookSubscriptions().filter(item => this.eligible(item)).length;
@@ -202,7 +214,7 @@ export class WxEventWebhooks {
 
     const expires = Math.min(grant.expires, now + Math.min(params.ttlMs ?? defaultLifetime, defaultLifetime));
     const draft: WxWebhookSubscription = { id, revision: newToken(18), grantId: grant.id, name: params.name, chatId,
-      listenId: policy?.listenId, callback: url.href, secret, started: previous?.started ?? now,
+      listenId: policy?.listenId, options, callback: url.href, secret, started: previous?.started ?? now,
       expires, after: previous?.after ?? vault.latestEventCursor(), verifiedUntil: previous?.verifiedUntil ?? 0,
       attempts: previous?.attempts ?? 0, retryAt: previous?.retryAt ?? 0 };
     const pending = new AbortController();
@@ -237,7 +249,7 @@ export class WxEventWebhooks {
       const latest = vault.webhookSubscription(id);
       if (previous && latest?.revision === previous.revision) {
         Object.assign(draft, { after: latest.after, retryAt: latest.retryAt, attempts: latest.attempts,
-          lastDelivery: latest.lastDelivery, initialStatus: latest.initialStatus });
+          lastDelivery: latest.lastDelivery, initialStatus: latest.initialStatus, batchDueAt: latest.batchDueAt, batchThrough: latest.batchThrough });
         if (latest.secret !== secret) draft.previousSecret = { secret: latest.secret, until: this.now() + rotationWindow };
         else if (latest.previousSecret && latest.previousSecret.until > this.now()) draft.previousSecret = latest.previousSecret;
       }
@@ -269,21 +281,51 @@ export class WxEventWebhooks {
     const permitted = () => this.eligible(item) && this.ready(item) && vault.webhookSubscription(item.id)?.revision === item.revision;
     if (!permitted()) return;
     const initial = item.initialStatus;
-    const page = initial ? undefined : vault.events(item.after, 50, now, item.started - 1);
-    const match = page?.items.map(event => ({ event, data: matchingPayload(item, event) })).find(entry => entry.data);
+    const window = item.options?.batchWindowMs;
+    const page = initial ? undefined : vault.events(item.after, 50, now, item.started - 1, item.batchThrough);
+    const matches = [];
+    let oldest = Infinity;
+    let newest = -Infinity;
+    for (const event of page?.items ?? []) {
+      const data = matchingPayload(item, event);
+      if (!data) continue;
+      if (event.kind === 'message') {
+        const kind = vault.incomingKind(event, now);
+        if (!kind || (item.options?.kinds && !item.options.kinds.includes(kind))) continue;
+      }
+      const earlier = Math.min(oldest, event.time);
+      const later = Math.max(newest, event.time);
+      if (window && later - earlier > window) break;
+      oldest = earlier;
+      newest = later;
+      matches.push({ event, data });
+      if (!window || matches.length >= 20) break;
+    }
+    const match = matches[0];
     if (!initial && !match) {
-      vault.putWebhookSubscription({ ...item, after: page?.nextCursor ?? item.after, retryAt: now + sendInterval });
+      vault.putWebhookSubscription({ ...item, after: item.batchThrough ?? page?.nextCursor ?? item.after, retryAt: now + sendInterval,
+        batchThrough: undefined, batchDueAt: undefined, attempts: 0 });
       return;
     }
-    const after = match?.event.cursor ?? item.after;
+    if (window && !item.batchDueAt) {
+      vault.putWebhookSubscription({ ...item, batchDueAt: now + window, retryAt: now + window });
+      return;
+    }
+    const after = matches.at(-1)?.event.cursor ?? item.after;
+    if (window && item.batchThrough === undefined) {
+      // Pin the batch before I/O so a crash after acceptance can replay the same event.
+      item.batchThrough = after;
+      vault.putWebhookSubscription(item);
+    }
     const occurred = initial?.time ?? match!.event.time;
-    const data = initial ? { state: initial.state, initial: true } : match!.data;
-    const eventId = 'evt_' + sha256(JSON.stringify([item.id, initial?.id ?? after]));
+    const data = initial ? { state: initial.state, initial: true } : window
+      ? { ...match!.data, messageIds: matches.map(entry => entry.event.messageId!) } : match!.data;
+    const eventId = 'evt_' + sha256(JSON.stringify([item.id, window ? matches.map(entry => entry.event.cursor) : initial?.id ?? after]));
     const body = JSON.stringify({ eventId, name: item.name, timestamp: new Date(occurred).toISOString(), data, cursor: null });
     let status = 0;
     let retryAfter: string | undefined;
     try {
-      const sendable = () => permitted() && vault.withinRetention(occurred, this.now());
+      const sendable = () => permitted() && vault.withinRetention(Math.min(occurred, oldest), this.now());
       ({ status, retryAfter } = await this.post(new URL(item.callback), body, signedHeaders(item, eventId, body, now, true), sendable, this.stop.signal));
     } catch { /* Network failures become a bounded retry. */ }
     if (!permitted()) return;
@@ -297,7 +339,8 @@ export class WxEventWebhooks {
       vault.putWebhookSubscription({ ...item, attempts: item.attempts + 1, retryAt: time + Math.max(delay, Math.min(seconds * 1000, 300_000)),
         lastDelivery: { state: 'retrying', time } });
     } else {
-      vault.putWebhookSubscription({ ...item, initialStatus: undefined, after, attempts: 0, retryAt: time + sendInterval,
+      vault.putWebhookSubscription({ ...item, initialStatus: undefined, batchDueAt: undefined, batchThrough: undefined,
+        after, attempts: 0, retryAt: time + sendInterval,
         lastDelivery: { state: success ? 'accepted' : 'failed', time } });
     }
   }

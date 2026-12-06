@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { nativeLoginProgressStates } from './wechat-api.js';
+import { historyCoverageSchema } from './wechat-history-coverage.js';
 import { forwardedAttachmentHints, forwardedEntryKinds, forwardedLimits, forwardedReasons, forwardedStates } from './wechat-forwarded.js';
 import { audioContentMimes, officeImagePageLimit, officeImagesPerPage, speechLanguages, speechStartLimit,
   stickerAnimationFormats, stickerFramesPerRead } from './wechat-media-analysis.js';
@@ -175,6 +176,7 @@ const sendStatus = z.looseObject({
 const resultShapes = {
   chats: list(chat),
   messages: list(message).extend({ scope: z.enum(['local_wechat_history', 'retained_wechat_archive', 'recalled_wechat_copy']).optional(),
+    historyCoverage: historyCoverageSchema.optional(),
     coverage: z.strictObject({ partial: z.boolean(), missingSubtype: count.optional() }).optional(),
     kinds: z.array(z.enum(messageKinds)).optional(), compact: z.literal(true).optional(),
     returned: count.optional(), day: z.object({ date: z.iso.date(), timeZone: text }).optional(),
@@ -233,13 +235,17 @@ const resultShapes = {
     automaticLoginAttemptUsed: z.boolean().optional().describe('本次掉线已使用一次自动登录机会，后续可由本人手动发起。'),
     login: z.looseObject({ state: text, expiresAt: text, qrAvailable: z.boolean() }).optional(),
     nativeLoginProgress: z.object({ state: z.enum(nativeLoginProgressStates), observedAt: text }).optional(),
-    mcpEvents: z.object({ active: count, lastDelivery: z.enum(['accepted', 'retrying', 'failed']).optional(), time: text.optional() }).optional(),
+    mcpEvents: z.object({ mode: z.enum(['disabled', 'discovery_only', 'configured']),
+      ordinaryChatTool: z.literal('wechat_list_events'), active: count,
+      lastDelivery: z.enum(['accepted', 'retrying', 'failed']).optional(), time: text.optional() }).optional(),
     notifications: z.looseObject({ state: text, time: text.optional() }), pdfAttachmentsAvailable: z.boolean() }),
   retention: z.looseObject({ shortTermDays: count, archivePolicy: text, messages: count, retainedMessages: count, events: count,
     lastCleanupAt: text.nullable(), pendingDrafts: count, nativeRetention: text, nativeAutoDownloadMaxBytes: count.nullable(),
     stagingUploads: z.looseObject({ pending: count, overdue: count, unconfirmed: count, lastUnconfirmedAt: text.nullable() }) }),
   events: z.looseObject({ items: z.array(z.looseObject({ cursor: count, kind: text, time: count,
-    chatId: text.optional(), messageId: text.optional(), state: text.optional() })), nextCursor: count }),
+    chatId: text.optional(), messageId: text.optional(), messageKind: z.enum(messageKinds).optional(), state: text.optional() })),
+    nextCursor: count, through: count.optional(), hasMore: z.boolean().optional(),
+    gaps: z.array(z.object({ cursor: count, state: text.optional() })).optional() }),
   listeningRules: z.looseObject({ items: z.array(z.looseObject({ chatId: text, listen: z.boolean(),
     retain: z.boolean(), retainSince: text.optional(), error: text.optional() })) }),
   login: z.looseObject({ state: text, expiresInSeconds: count.optional(), url: text.optional(), ownerConfirmationRequired: z.boolean(),

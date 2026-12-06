@@ -5,7 +5,7 @@ import Database from 'better-sqlite3';
 import { assertPrivateDirectory, assertPrivateFile, ensurePrivateDirectory, readSecretFile, writeNewPrivateFile } from './config.js';
 import { newToken } from './credentials.js';
 import type { MessageDay } from './wechat-message-date.js';
-import { appMessageKinds, matchesMessageKinds } from './wechat-message-kind.js';
+import { appMessageKinds, matchesMessageKinds, messageKind } from './wechat-message-kind.js';
 import type { MessageKind } from './wechat-message-kind.js';
 
 export const messageLifetime = 7 * 24 * 60 * 60_000;
@@ -99,6 +99,7 @@ export interface LocalEvent {
   time: number;
   chatId?: string;
   messageId?: string;
+  messageKind?: MessageKind;
   state?: string;
   validUntil?: number;
 }
@@ -122,6 +123,9 @@ export interface WxWebhookSubscription {
   attempts: number;
   retryAt: number;
   initialStatus?: { id: string; time: number; state: string };
+  options?: { kinds?: MessageKind[]; batchWindowMs?: number };
+  batchDueAt?: number;
+  batchThrough?: number;
   lastDelivery?: { state: 'accepted' | 'retrying' | 'failed'; time: number };
 }
 
@@ -464,10 +468,32 @@ export class WxVault {
       .run(id, event.time, this.seal('events', id, { ...event, listenId }));
   }
 
-  events(after: number, limit: number, now: number, since = now - messageLifetime) {
-    const rows = this.db.prepare('SELECT seq, item_key, received, data FROM events WHERE seq > ? AND received > ? ORDER BY seq LIMIT ?')
-      .all(after, Math.max(since, this.eventAndQueueCutoff(now)), limit) as EventRow[];
+  events(after: number, limit: number, now: number, since = now - messageLifetime, through = Number.MAX_SAFE_INTEGER) {
+    const rows = this.db.prepare('SELECT seq, item_key, received, data FROM events WHERE seq > ? AND seq <= ? AND received > ? ORDER BY seq LIMIT ?')
+      .all(after, through, Math.max(since, this.eventAndQueueCutoff(now)), limit) as EventRow[];
     return { items: this.visibleEvents(rows), nextCursor: rows.at(-1)?.seq ?? after };
+  }
+
+  incomingKind(event: LocalEvent, now: number) {
+    if (event.kind !== 'message' || !event.messageId) return;
+    // Older encrypted events contain only the associated message ID.
+    const kind = event.messageKind ?? messageKind(this.savedMessage(event.messageId, now)?.message ?? {});
+    if (kind !== 'system' && kind !== 'nudge' && kind !== 'file_upload_notice' && kind !== 'recalled') return kind;
+  }
+
+  inboundEvents(after: number, limit: number, now: number, filter: { chatId?: string; kinds?: MessageKind[]; through?: number }) {
+    const latest = this.latestEventCursor();
+    const through = Math.max(after, Math.min(filter.through ?? latest, latest));
+    const page = this.events(after, limit, now, undefined, through);
+    const items = page.items.flatMap(event => {
+      if (filter.chatId && event.chatId !== filter.chatId) return [];
+      const kind = this.incomingKind(event, now);
+      return kind && (!filter.kinds || filter.kinds.includes(kind)) ? [{ ...event, messageKind: kind }] : [];
+    });
+    const hasMore = page.nextCursor > after && page.nextCursor < through;
+    const gaps = page.items.filter(event => event.kind === 'event_gap' && (!filter.chatId || !event.chatId || event.chatId === filter.chatId));
+    return { items, through, hasMore, nextCursor: hasMore ? page.nextCursor : through,
+      ...(gaps.length ? { gaps: gaps.map(({ cursor, state }) => ({ cursor, state })) } : {}) };
   }
 
   recentEvents(limit: number, now: number) {
@@ -481,8 +507,8 @@ export class WxVault {
     return row.cursor ?? 0;
   }
 
-  webhookSubscriptionId(grantId: string, name: WxWebhookEvent, chatId: string | undefined, callback: string) {
-    return 'sub_' + this.keyed('webhook', JSON.stringify([grantId, name, chatId, callback]));
+  webhookSubscriptionId(grantId: string, name: WxWebhookEvent, chatId: string | undefined, callback: string, options?: WxWebhookSubscription['options']) {
+    return 'sub_' + this.keyed('webhook', JSON.stringify([grantId, name, chatId, callback, ...(options ? [options] : [])]));
   }
 
   webhookSubscriptions() {
@@ -608,7 +634,8 @@ export class WxVault {
         // Replaying a read cannot extend the original retention period or apply a newer permission.
         const received = Math.min(read.occurred, Date.parse(message.createdAt));
         if (this.saveMessage(message, received, now, read.retainId !== undefined && read.retainId === policy.retainId)) {
-          this.addEvent('message:' + message.id, { kind: 'message', time: received, chatId: read.chatId, messageId: message.id }, now, read.listenId);
+          this.addEvent('message:' + message.id, { kind: 'message', time: received, chatId: read.chatId,
+            messageId: message.id, messageKind: messageKind(message) }, now, read.listenId);
         }
       }
     }).immediate();
