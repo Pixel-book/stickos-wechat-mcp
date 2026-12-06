@@ -3222,7 +3222,8 @@ test('synthetic chat draft exposes an authenticated view and fixed fixture witho
   const { tools } = await call.list();
   assert.equal(tools.find(tool => tool.name === 'wechat_test_chat_attachment')._meta.ui.resourceUri, uiUri);
   const { resources } = await call.listResources();
-  assert.deepEqual(resources.map(({ uri }) => uri), [uiUri, 'ui://stickos/wechat-chat-draft-v1.html', 'ui://stickos/wechat-chat-draft-v2.html',
+  assert.deepEqual(resources.map(({ uri }) => uri), ['ui://stickos/wechat-send-confirmation-v1.html',
+    uiUri, 'ui://stickos/wechat-chat-draft-v1.html', 'ui://stickos/wechat-chat-draft-v2.html',
     'ui://stickos/wechat-chat-draft-v3.html', 'ui://stickos/wechat-chat-draft-v4.html', 'ui://stickos/wechat-chat-draft-v5.html', 'ui://stickos/wechat-chat-draft-v6.html',
     'ui://stickos/wechat-chat-draft-v7.html', 'ui://stickos/wechat-chat-draft-v8.html', 'ui://stickos/wechat-chat-draft-v9.html', 'ui://stickos/wechat-chat-draft-v10.html',
     'ui://stickos/wechat-chat-draft-v11.html', 'ui://stickos/wechat-chat-draft-v12.html', 'ui://stickos/wechat-chat-draft-v13.html', 'ui://stickos/wechat-chat-draft-v14.html',
@@ -5591,7 +5592,8 @@ test('MCP publishes result schemas and excludes mismatched account and chat reco
   const f = await fixture(t);
   const call = await oauth(t, f, 'wechat:read wechat:send');
   const { tools } = await call.list();
-  assert.equal(tools.length, 30);
+  assert.equal(tools.length, 31);
+  assert.deepEqual(tools.find(tool => tool.name === 'wechat_decide_chat_send')?._meta?.ui?.visibility, ['app']);
   assert.ok(tools.every(tool => tool.outputSchema?.type === 'object'));
   for (const name of ['wechat_list_groups', 'wechat_search_contacts', 'wechat_get_messages', 'wechat_list_group_members', 'wechat_get_forwarded_messages']) {
     const { outputSchema } = tools.find(tool => tool.name === name);
@@ -6290,6 +6292,113 @@ test('a delayed chat lookup and old permission form cannot survive a management 
   assert.doesNotMatch(await result.text(), /first-account-only/);
   assert.equal((await form(f, whiteList, sid, { ...context, action: 'save', chatId: 'only-first-account-fixture', send: 'on' })).status, 409);
   assert.equal(f.primary.vault.rule('only-first-account-fixture'), undefined);
+});
+
+test('ordinary Chat confirms exactly one immutable text to an unconfigured verified recipient', async t => {
+  const f = await fixture(t);
+  const callback = 'https://chatgpt.com/connector_platform_oauth_redirect';
+  const chat = await oauth(t, f, 'wechat:read wechat:send', { callback });
+  const text = 'Synthetic notice <b>display as text</b>';
+  const input = { chatId: f.group, text, idempotencyKey: 'ordinary-chat-confirm-once' };
+  const methods = (await chat.list()).tools;
+  const decide = methods.find(tool => tool.name === 'wechat_decide_chat_send');
+  assert.deepEqual(decide?._meta?.ui?.visibility, ['app']);
+  assert.equal(methods.find(tool => tool.name === 'wechat_send_message').annotations.readOnlyHint, false);
+  assert.equal(f.primary.vault.rule(f.group), undefined);
+  f.calls.initialReceipt = id => ({ id, state: 'succeeded', destination: f.group });
+  const first = await chat.raw('wechat_send_message', input);
+  assert.equal(first.structuredContent.sent, false);
+  const card = first._meta?.sendConfirmation;
+  assert.ok(card?.ticket && card.approvalId);
+  assert.equal(card.chatId, f.group);
+  assert.equal(card.text, text);
+  assert.equal(JSON.stringify([first.content, first.structuredContent]).includes(card.ticket), false);
+  const args = { approvalId: card.approvalId, ticket: card.ticket, decision: 'approve' };
+  assert.equal(f.calls.sendRequests, 0);
+  const wrong = await chat.raw('wechat_decide_chat_send', { ...args, ticket: 'a'.repeat(43) });
+  assert.equal(wrong.isError, true);
+  const override = await chat.raw('wechat_decide_chat_send', { ...args, chatId: 'filehelper', text: 'Synthetic replacement' });
+  assert.equal(override.isError, true);
+  const changed = await chat('wechat_send_message', { ...input, text: 'another payload' });
+  assert.equal(changed.error, 'idempotency_conflict');
+  f.advance(31_000);
+  const other = await oauth(t, f, 'wechat:read wechat:send', { callback });
+  assert.equal((await other.raw('wechat_decide_chat_send', args)).isError, true);
+  assert.equal(f.calls.sendRequests, 0);
+  await f.restartHub();
+  const reoffered = await chat.raw('wechat_send_message', input);
+  assert.equal(reoffered.structuredContent.approvalId, card.approvalId);
+  const freshArgs = { ...args, ticket: reoffered._meta.sendConfirmation.ticket };
+  const receipts = await Promise.all([chat.raw('wechat_decide_chat_send', freshArgs), chat.raw('wechat_decide_chat_send', freshArgs)]);
+  assert.ok(receipts.some(result => result.structuredContent?.sent === true));
+  assert.equal((await chat('wechat_get_send_status', { approvalId: card.approvalId })).sent, true);
+  assert.deepEqual(f.calls.sends, [{ threadId: input.chatId, text }]);
+  assert.equal((await chat('wechat_send_message', input)).sent, true);
+  assert.equal(f.calls.sendRequests, 1);
+  assert.equal(f.primary.vault.rule(f.group), undefined);
+});
+
+test('ordinary Chat cancellation, blocking, expiry and scope checks cannot send a pending text', async t => {
+  const f = await fixture(t);
+  const callback = 'https://chatgpt.com/connector_platform_oauth_redirect';
+  const chat = await oauth(t, f, 'wechat:read wechat:send', { callback });
+  const offer = (key, chatId = f.group) => chat.raw('wechat_send_message', { chatId, text: 'Synthetic cancel fixture', idempotencyKey: key });
+  const review = (card, decision) => chat.raw('wechat_decide_chat_send', {
+    approvalId: card.approvalId, ticket: card.ticket, decision,
+  });
+  const cancel = (await offer('chat-cancel'))._meta.sendConfirmation;
+  assert.equal((await review(cancel, 'cancel')).structuredContent.sent, false);
+  await review(cancel, 'approve');
+  assert.equal((await chat('wechat_get_send_status', { approvalId: cancel.approvalId })).state, 'denied');
+  const expiring = (await offer('chat-expire'))._meta.sendConfirmation;
+  f.advance(5 * 60_000 + 1);
+  assert.equal((await review(expiring, 'approve')).isError, true);
+  const blocked = (await offer('chat-block-after-offer'))._meta.sendConfirmation;
+  f.primary.vault.setPermissions(f.group, { send: false, listen: false, retain: false }, f.now());
+  await review(blocked, 'approve');
+  await f.restartHub();
+  assert.equal((await offer('chat-still-blocked')).structuredContent.error, 'recipient_not_allowed');
+  const stranger = await offer('chat-unknown', 'fixture-absent-contact');
+  assert.ok(stranger.isError);
+  assert.equal(stranger._meta?.sendConfirmation, undefined);
+  const known = await offer('chat-explicit-approval', 'filehelper');
+  assert.equal(known.structuredContent.sent, false);
+  assert.ok(known._meta?.sendConfirmation);
+  const pending = await chat('wechat_get_send_status', { approvalId: known.structuredContent.approvalId });
+  assert.equal(pending.confirmationSurface, 'chat_card');
+  const denied = await chat('wechat_send_message', { chatId: 'filehelper', text: 'Synthetic direct only',
+    requireDirect: true, idempotencyKey: 'chat-require-direct' });
+  assert.equal(denied.error, 'direct_send_not_authorized');
+  f.advance(31_000);
+  const readonly = await oauth(t, f, 'wechat:read', { callback });
+  const noScope = await readonly.raw('wechat_send_message', { chatId: 'filehelper', text: 'Read-only grant' });
+  assert.equal(noScope.structuredContent.error, 'insufficient_scope');
+  assert.equal(noScope._meta?.sendConfirmation, undefined);
+  f.calls.onAccountRead = () => {
+    f.calls.onAccountRead = undefined;
+    f.primary.vault.setPermissions('filehelper', { send: false, listen: false, retain: false }, f.now());
+  };
+  await review(known._meta.sendConfirmation, 'approve');
+  assert.equal(f.calls.sendRequests, 0);
+});
+
+test('ordinary Chat keeps a long-term text direct but an explicit preview never dispatches', async t => {
+  const f = await fixture(t);
+  const chat = await oauth(t, f, 'wechat:read wechat:send', { callback: 'https://chatgpt.com/connector_platform_oauth_redirect' });
+  const target = 'filehelper';
+  f.primary.vault.setPermissions(target, { listen: false, retain: false, send: true }, f.now(), true);
+  f.calls.initialReceipt = id => ({ id, state: 'succeeded', destination: target });
+  const payload = { chatId: target, text: 'Synthetic reviewed text', idempotencyKey: 'chat-review-direct' };
+  const review = await chat.raw('wechat_send_message', { ...payload, requireConfirmation: true });
+  assert.equal(review.structuredContent.sent, false);
+  assert.ok(review._meta.sendConfirmation);
+  const collision = await chat.raw('wechat_send_message', { ...payload, requireDirect: true, requireConfirmation: true });
+  assert.ok(collision.isError);
+  assert.equal(f.calls.sendRequests, 0);
+  const direct = await chat.raw('wechat_send_message', { ...payload, idempotencyKey: 'chat-direct-as-usual' });
+  assert.equal(direct.structuredContent.sent, true);
+  assert.equal(direct._meta?.sendConfirmation, undefined);
+  assert.equal(f.calls.sendRequests, 1);
 });
 
 test('owner approval defends against message instructions, forged web requests and duplicate sends', async (t) => {

@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>确认微信消息</title>
+  <style>
+    :root { color-scheme: light dark; font: 15px/1.5 system-ui, sans-serif; }
+    body { margin: 0; padding: 12px; }
+    h1 { margin: 0; font-size: 1.06rem; }
+    p { margin: .25rem 0; }
+    #chat-id { font: .8rem/1.5 monospace; }
+    #body { margin: .75rem 0; border-inline-start: 3px solid GrayText; padding-inline-start: .75rem;
+      max-height: 14rem; overflow: auto; white-space: pre-wrap; unicode-bidi: plaintext; }
+    #body, bdi { overflow-wrap: anywhere; }
+    #actions { display: flex; flex-wrap: wrap; gap: .5rem; margin: .75rem 0; }
+    button { padding: .5rem .9rem; font: inherit; border: 1px solid GrayText; border-radius: .5rem; cursor: pointer; }
+    #approve { background: #126442; color: white; border-color: #126442; }
+    #status { font-size: .92rem; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1 id="heading">微信发送回执</h1>
+    <section id="preview" hidden aria-label="收件人和待发正文">
+      <p>收件人　<bdi id="recipient"></bdi></p>
+      <p id="identity">会话 ID　<bdi id="chat-id" dir="ltr"></bdi></p>
+      <div id="body" dir="auto" tabindex="0" aria-label="消息正文"></div>
+    </section>
+    <div id="actions" hidden>
+      <button type="button" id="approve">确认发送</button>
+      <button type="button" id="cancel">取消</button>
+    </div>
+    <p role="status" id="status">正在读取发送状态…</p>
+  </main>
+  <script>
+    const get = id => document.getElementById(id);
+    const parentWindow = window.parent;
+    const toolName = 'wechat_decide_chat_send';
+    const expired = '这次确认已过期。请重新发起发送。';
+    const uncertain = '未取得发送回执。请在聊天里查询这条消息的发送状态。';
+    let hostOrigin;
+    let hostTools = false;
+    let offer;
+    let expiryTimer;
+    let inFlight;
+    let closed = false;
+
+    function clearOffer() {
+      clearTimeout(expiryTimer);
+      offer = undefined;
+      get('actions').hidden = true;
+    }
+    function finish(message) {
+      clearOffer();
+      closed = true;
+      get('heading').textContent = '微信发送回执';
+      get('status').textContent = message;
+    }
+    function fields(result) {
+      if (result?.structuredContent) return result.structuredContent;
+      const block = result?.content?.find(item => item.type === 'text');
+      try { return block && JSON.parse(block.text); } catch { return undefined; }
+    }
+    function receipt(result) {
+      const value = fields(result);
+      if (typeof value?.message === 'string' && value.message.length) return value.message;
+      return value?.sent === true ? '微信已确认发送成功。' : uncertain;
+    }
+    function showActions() {
+      const supported = hostTools || typeof window.openai?.callTool === 'function';
+      get('actions').hidden = !supported;
+      get('status').textContent = supported ? '仅授权发送这一条。' : '当前客户端无法提交这张确认卡。';
+    }
+    function render(result) {
+      if (closed || inFlight || !result) return;
+      const card = result._meta?.sendConfirmation;
+      if (!card) {
+        if (!offer && fields(result)) get('status').textContent = receipt(result);
+        return;
+      }
+      if (typeof card.ticket !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(card.ticket) ||
+          typeof card.approvalId !== 'string' || !/^[A-Za-z0-9_-]{24}$/.test(card.approvalId) ||
+          typeof card.chatId !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_@.-]{0,255}$/.test(card.chatId) ||
+          typeof card.text !== 'string' || !card.text.trim() || card.text.length > 65536) {
+        finish('无法核对待发消息。请重新发起发送。');
+        return;
+      }
+      const deadline = typeof card.expiresAt === 'number' ? card.expiresAt : Date.parse(card.expiresAt);
+      if (!Number.isFinite(deadline) || deadline <= Date.now()) { finish(expired); return; }
+      if (offer) {
+        if (offer.approvalId !== card.approvalId || offer.ticket !== card.ticket || offer.chatId !== card.chatId ||
+            offer.text !== card.text || offer.label !== card.label) finish('待发消息已变更。请重新发起发送。');
+        else showActions();
+        return;
+      }
+      offer = { ...card, deadline };
+      const label = typeof card.label === 'string' && card.label.trim() ? card.label : card.chatId;
+      get('heading').textContent = '确认这条微信消息';
+      get('recipient').textContent = label;
+      get('chat-id').textContent = card.chatId;
+      get('identity').hidden = label === card.chatId;
+      get('body').textContent = card.text;
+      get('preview').hidden = false;
+      showActions();
+      expiryTimer = setTimeout(() => finish(expired), Math.min(deadline - Date.now(), 2147483647));
+    }
+    function readLegacyGlobals() {
+      const bridge = window.openai;
+      if (!bridge || typeof bridge.callTool !== 'function') return;
+      const meta = bridge.toolResponseMetadata;
+      const envelope = [meta?.mcp_tool_result, meta?.call_tool_result].find(value => value?._meta);
+      render(envelope ?? { structuredContent: bridge.toolOutput, _meta: meta?._meta ?? meta });
+    }
+
+    function post(message, origin) {
+      parentWindow.postMessage({ jsonrpc: '2.0', ...message }, origin);
+    }
+    function settle(result) {
+      if (!inFlight) return;
+      clearTimeout(inFlight.timer);
+      inFlight = undefined;
+      finish(receipt(result));
+    }
+    function decide(event, decision) {
+      if (!event.isTrusted || closed || !offer || inFlight || get('actions').hidden) return;
+      if (Date.now() >= offer.deadline) { finish(expired); return; }
+      const args = { approvalId: offer.approvalId, ticket: offer.ticket, decision };
+      clearOffer();
+      get('status').textContent = decision === 'cancel' ? '正在取消…' : '正在等待微信回执…';
+      inFlight = { timer: setTimeout(() => settle(), 35000) };
+      try {
+        if (hostTools) post({ id: 2, method: 'tools/call', params: { name: toolName, arguments: args } }, hostOrigin);
+        else Promise.resolve(window.openai.callTool(toolName, args)).then(settle, () => settle());
+      } catch { settle(); }
+    }
+    get('approve').addEventListener('click', e => decide(e, 'approve'));
+    get('cancel').addEventListener('click', e => decide(e, 'cancel'));
+    window.addEventListener('openai:set_globals', readLegacyGlobals);
+    window.addEventListener('message', event => {
+      const data = event.data;
+      if (event.source !== parentWindow || parentWindow === window || data?.jsonrpc !== '2.0') return;
+      if (!hostOrigin) {
+        if (data.id !== 1 || data.method || !data.result?.hostCapabilities || !event.origin.startsWith('https://')) return;
+        hostOrigin = event.origin;
+        hostTools = Boolean(data.result.hostCapabilities.serverTools);
+        post({ method: 'ui/notifications/initialized' }, hostOrigin);
+        return;
+      }
+      if (event.origin !== hostOrigin) return;
+      if (data.method === 'ui/notifications/tool-result') render(data.params);
+      else if (hostTools && !data.method && data.id === 2) settle(data.result);
+      else if ((data.method === 'ui/resource-teardown' || data.method === 'ping') && data.id !== undefined) {
+        if (data.method === 'ui/resource-teardown') {
+          if (inFlight) clearTimeout(inFlight.timer);
+          inFlight = undefined;
+          finish('卡片已关闭。');
+        }
+        post({ id: data.id, result: {} }, hostOrigin);
+      }
+    });
+    if (parentWindow !== window) post({ id: 1, method: 'ui/initialize', params: { appInfo: {
+      name: 'StickOS 微信发送确认', version: '1.0.0' }, appCapabilities: {}, protocolVersion: '2026-01-26' } }, '*');
+    readLegacyGlobals();
+    if (typeof ResizeObserver !== 'undefined') new ResizeObserver(() => {
+      const height = document.body.scrollHeight;
+      if (hostOrigin) post({ method: 'ui/notifications/size-changed', params: { height } }, hostOrigin);
+      else window.openai?.notifyIntrinsicHeight?.(height);
+    }).observe(document.body);
+  </script>
+</body>
+</html>

@@ -94,8 +94,8 @@ function policyFields(session: Session) {
   return input('csrf', session.csrf) + input('account', session.accountId) + input('view', session.eventView);
 }
 
-function policyFlags(rule?: Rule) {
-  const sendMode = rule ? ruleSendMode(rule) : 'approval';
+function policyFlags(rule?: Rule, blocked = false) {
+  const sendMode = rule ? ruleSendMode(rule) : blocked ? 'disabled' : 'approval';
   const checkbox = (name: string, label: string, checked?: boolean) => '<label><input type="checkbox" name="' + name + '"'
     + (checked ? ' checked' : '') + '>' + label + '</label>';
   return checkbox('listen', '监听新消息', rule?.listen)
@@ -105,8 +105,8 @@ function policyFlags(rule?: Rule) {
     + (rule?.directSend ? '<p class="small">长期发送授权自 ' + formatted(rule.directSend.since) + ' 生效。</p>' : '');
 }
 
-function policyStamp(rule?: Rule) {
-  return rule ? sha256(JSON.stringify([rule.updatedAt, rule.listen, rule.retain, rule.sendId, rule.listenId, rule.retainId, rule.directSend?.id])) : 'none';
+function policyStamp(rule?: Rule, blocked = false) {
+  return rule ? sha256(JSON.stringify([rule.updatedAt, rule.listen, rule.retain, rule.sendId, rule.listenId, rule.retainId, rule.directSend?.id])) : blocked ? 'blocked' : 'none';
 }
 
 function policySearch(session: Session, source: ChatCatalog = 'recent', query = '') {
@@ -582,7 +582,7 @@ export function createWechatPortal(config: HubConfig, auth: AuthConfig, core: St
         return policyPage(res, '收件会话资料已更新', '<p>请重新核对会话后确认授权。</p>', 409);
       }
       const existing = account.vault.rule(target.id);
-      if (review.stamp !== policyStamp(existing) || (!existing && account.vault.rules().length >= 200)) {
+      if (review.stamp !== policyStamp(existing, account.vault.sendBlocked(target.id)) || (!existing && account.vault.rules().length >= 200)) {
         return policyPage(res, '会话权限已更新', '<p>请重新核对会话后保存。</p>', 409);
       }
       account.vault.setPermissions(target.id, { listen: review.listen, retain: review.retain, send: true }, now(), true);
@@ -608,10 +608,11 @@ export function createWechatPortal(config: HubConfig, auth: AuthConfig, core: St
         const target = await account.policyChat(catalog, chat.data, signal);
         if (!active()) return res.sendStatus(401);
         const current = account.vault.rule(target.id);
+        const blocked = account.vault.sendBlocked(target.id);
         return policyPage(res, '配置会话权限', '<section><p>' + escape(account.label) + '</p><p><bdi class="chat-label">'
           + escape(target.label) + '</bdi> · ' + target.kind + '</p><p><code>' + escape(target.id) + '</code></p>'
           + '<form method="post" action="' + path + '/policy">' + policyFields(session) + input('chatId', target.id)
-          + input('ruleStamp', policyStamp(current)) + policyFlags(current)
+          + input('ruleStamp', policyStamp(current, blocked)) + policyFlags(current, blocked)
           + '<button class="primary" name="action" value="save">保存三项权限</button></form></section>');
       } catch (error) {
         if (signal.aborted) return;
@@ -625,7 +626,7 @@ export function createWechatPortal(config: HubConfig, auth: AuthConfig, core: St
     if (!chat.success || (!revokeDirect && action !== undefined && action !== 'save' && action !== 'remove')) return res.sendStatus(400);
     const existing = account.vault.rule(chat.data);
     const stamp = val(req.body, 'ruleStamp');
-    if ((revokeDirect || Object.hasOwn(req.body, 'ruleStamp')) && stamp !== policyStamp(existing)) {
+    if ((revokeDirect || Object.hasOwn(req.body, 'ruleStamp')) && stamp !== policyStamp(existing, account.vault.sendBlocked(chat.data))) {
       return policyPage(res, '会话权限已更新', '<p>请重新打开该会话，核对当前权限后再保存。</p>', 409);
     }
     if (revokeDirect) {
@@ -649,7 +650,7 @@ export function createWechatPortal(config: HubConfig, auth: AuthConfig, core: St
       session.directReview = undefined;
       const signal = responseLifetime(res);
       const active = () => authSession(req) === session && view === session.eventView;
-      const original = policyStamp(existing);
+      const original = policyStamp(existing, account.vault.sendBlocked(chat.data));
       try {
         let catalog: ChatCatalog = 'recent';
         let target: PolicyChat;
@@ -660,7 +661,7 @@ export function createWechatPortal(config: HubConfig, auth: AuthConfig, core: St
           target = await account.policyChat(catalog, chat.data, signal);
         }
         if (!active()) return res.sendStatus(401);
-        if (original !== policyStamp(account.vault.rule(chat.data))) {
+        if (original !== policyStamp(account.vault.rule(chat.data), account.vault.sendBlocked(chat.data))) {
           return policyPage(res, '会话权限已更新', '<p>请重新核对会话后保存。</p>', 409);
         }
         const ticket = newToken(18);
@@ -984,7 +985,8 @@ export function createWechatPortal(config: HubConfig, auth: AuthConfig, core: St
     const policy = policyFields(session);
     const policyOpen = showPolicy || [feedback.policy_saved, feedback.direct_granted, feedback.direct_revoked].includes(notice ?? '');
     const rules = '<details id="policy"' + (policyOpen ? ' open' : '') + '><summary>会话白名单</summary>'
-      + '<p>未授权的会话禁止发送。添加会话时默认选逐条审批，保存后生效。改为禁止发送会作废该会话的待审批草稿。</p>'
+      + (account === accounts.primary ? '<p>ChatGPT 可对未设置权限的收件人申请单条普通文本。核对聊天卡片后，点「确认发送」只发这一条。</p>' : '')
+      + '<p>长期授权允许该会话直接发送普通文本。选择禁止发送或撤销全部会阻止新申请，并作废待审批草稿。</p>'
       + policySearch(session) + '<details><summary>手动输入会话 ID</summary><form method="post" action="' + path + '/policy">' + policy
       + '<label>会话 ID<input name="chatId" maxlength="256" required></label>'
       + policyFlags() + '<button class="primary">保存三项权限</button></form></details>'
@@ -1007,7 +1009,8 @@ export function createWechatPortal(config: HubConfig, auth: AuthConfig, core: St
             + ' · <a href="' + path + '/send?attachment=' + escape(draft.id) + '">下载核对</a></p>' : '')
           + (draft.state === 'upload' ? '<p><a href="' + uploadPath(draft.id) + '">选择附件</a></p>' : '')
           + '<form method="post" action="' + path + '/send">' + hidden + input('draftId', draft.id)
-          + (draft.state === 'pending' ? '<button class="primary" name="action" value="approve">确认发送</button>' : '')
+          + (draft.chatReview?.sendId === null ? '<p>请在原 ChatGPT 对话中确认本条消息。</p>'
+            : draft.state === 'pending' ? '<button class="primary" name="action" value="approve">确认发送</button>' : '')
           + '<button name="action" value="deny">拒绝</button></form></section>';
       }).join('') : '<p>当前没有待确认的消息。</p>') + '</details>';
     const receipts = account.vault.recentSendReceipts(now());

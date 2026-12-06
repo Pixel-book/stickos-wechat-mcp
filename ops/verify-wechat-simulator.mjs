@@ -27,11 +27,12 @@ import { resolveMessageDay } from '../dist/wechat-message-date.js';
 import { syntheticPdf } from './wechat-pdf-fixture.mjs';
 import { verifyLive } from './verify-live.mjs';
 
-const stickerSourcePolicy = process.argv[3];
+const chatSendOnly = process.argv[3] === '--chat-send-only';
+const stickerSourcePolicy = chatSendOnly ? undefined : process.argv[3];
 const stickerSourceOnly = process.argv[4] === '--source-only';
 assert.ok(process.argv[2] && [undefined, 'classic', 'numeric'].includes(stickerSourcePolicy)
   && (process.argv.length <= 4 || process.argv.length === 5 && stickerSourcePolicy && stickerSourceOnly),
-  'Usage: node ops/verify-wechat-simulator.mjs /path/to/wx-dev [classic|numeric [--source-only]]');
+  'Usage: node ops/verify-wechat-simulator.mjs /path/to/wx-dev [--chat-send-only | classic|numeric [--source-only]]');
 const binary = resolve(process.argv[2]);
 assert.match(basename(binary), /^wx-dev(?:\.exe)?$/);
 process.umask(0o077);
@@ -257,9 +258,10 @@ acceptance: try {
   const mediaRecovery = newRecoveryCode();
   const draftRecovery = newRecoveryCode();
   const largeDraftRecovery = newRecoveryCode();
+  const authChatRecovery = newRecoveryCode();
   const auth = { version: 1, totpSecret: factor, tokenSecret: newToken(), masterPasswordHash: hashMasterPassword(newToken()),
-    requireMasterPassword: false, recoveryCodeHashes: [secondaryRecovery, mediaRecovery, draftRecovery, largeDraftRecovery,
-      ...Array.from({ length: 4 }, newRecoveryCode)].map(recoveryHash) };
+    requireMasterPassword: false, recoveryCodeHashes: [secondaryRecovery, mediaRecovery, draftRecovery, largeDraftRecovery, authChatRecovery,
+      ...Array.from({ length: 3 }, newRecoveryCode)].map(recoveryHash) };
   const callbackOrigin = 'https://dot-callback.stickos.test';
   const eventKey = Buffer.from(newToken(), 'base64url');
   const webhookReceipts = [];
@@ -384,6 +386,10 @@ acceptance: try {
     return page.items?.length > 0;
   });
   await hub.wechatAccounts.primary.check();
+  const chatSendGrant = await authorize(resource, 'wechat:read wechat:send', authChatRecovery,
+    'https://chatgpt.com/connector_platform_oauth_redirect');
+  try { await verifyChatSendConfirmation(chatSendGrant.client); } finally { await chatSendGrant.client.close(); }
+  if (chatSendOnly) break acceptance;
   const autoDownloadConfig = join(root, 'auto-download-hub.json');
   writeNewPrivateFile(autoDownloadConfig, JSON.stringify(config));
   const runPolicy = (...args) => promisify(execFile)(process.execPath,
@@ -414,7 +420,7 @@ acceptance: try {
     const consent = await web('/oauth/authorize?' + query);
     const allowed = await form('/oauth/authorize', cookie(consent, 'mcp_hub_consent'), {
       interaction: field(await consent.text(), 'interaction'), factor: recovery ? 'recovery' : 'totp',
-      credential: recovery ?? nextCode(), action: 'approve', ...(recovery ? {} : { allow_send: 'yes' }),
+      credential: recovery ?? nextCode(), action: 'approve', ...(scope.split(' ').includes('wechat:send') ? { allow_send: 'yes' } : {}),
     });
     const redirected = new URL(allowed.headers.get('location'));
     assert.equal(redirected.searchParams.get('iss'), origin);
@@ -437,7 +443,8 @@ acceptance: try {
   const primaryGrant = await authorize(resource, 'wechat:read wechat:send offline_access');
   mcp = primaryGrant.client;
   const { tools } = await mcp.listTools();
-  assert.equal(tools.length, 30);
+  assert.equal(tools.length, 31);
+  assert.deepEqual(tools.find(item => item.name === 'wechat_decide_chat_send')?._meta?.ui?.visibility, ['app']);
   assert.ok(tools.every(tool => tool.outputSchema?.type === 'object'));
   const draftTool = tools.find(tool => tool.name === 'wechat_test_chat_attachment');
   assert.equal(draftTool?._meta?.ui?.resourceUri, 'ui://stickos/wechat-chat-draft-v23.html');
@@ -464,6 +471,69 @@ acceptance: try {
     assert.equal(outcome.isError === true, false, 'MCP call failed: ' + name + (data.error ? ' (' + data.error + ')' : ''));
     assert.deepEqual(outcome.structuredContent, data, name + ' structured result and legacy JSON');
     return data;
+  }
+
+  async function verifyChatSendConfirmation(client) {
+    const chatId = 'sim_mei';
+    const db = new Database(join(root, 'native', 'upstream.sqlite'), { readonly: true, fileMustExist: true });
+    try {
+      const count = db.prepare('SELECT count(*) AS total FROM sends WHERE account=?');
+      const before = count.get(accountId).total;
+      const directory = await tool('wechat_get_contact', { contactId: chatId }, client);
+      assert.equal(directory.id, chatId);
+      const policy = () => tool('wechat_list_send_whitelist', { chatId }, client);
+      const initial = await policy();
+      assert.equal(initial.mode, 'approval');
+      assert.ok(!initial.chatIds.includes(chatId));
+      assert.equal(initial.clientSendAuthorized, true);
+      assert.ok(!config.wechat.sendWhitelist.includes(chatId));
+      const prepare = async (text, idempotencyKey) => {
+        const result = await callTool({ name: 'wechat_send_message', arguments: { chatId, text, idempotencyKey } }, client);
+        assert.ok(!result.isError, 'The synthetic ChatGPT session must be able to prepare this single text');
+        assert.equal(result.structuredContent.state, 'awaiting_owner_approval');
+        const { approvalId, ticket } = result._meta.sendConfirmation;
+        assert.equal(approvalId, result.structuredContent.approvalId);
+        assert.equal(typeof ticket, 'string');
+        assert.ok(ticket.length >= 24);
+        assert.ok(!JSON.stringify([result.content, result.structuredContent]).includes(ticket));
+        return { approvalId, ticket };
+      };
+      const decide = (selected, decision) => callTool({ name: 'wechat_decide_chat_send',
+        arguments: { ...selected, decision } }, client);
+      const canceled = await prepare('Synthetic text canceled inside chat', 'rust-chat-cancel');
+      assert.equal(count.get(accountId).total, before);
+      assert.ok(!(await decide(canceled, 'cancel')).isError);
+      const status = (approvalId) => tool('wechat_get_send_status', { approvalId }, client);
+      assert.equal((await status(canceled.approvalId)).state, 'denied');
+      await decide(canceled, 'approve');
+      assert.equal(count.get(accountId).total, before, 'Canceling and replaying must never reach the synthetic upstream');
+
+      const approvedText = 'Synthetic text approved inside chat';
+      const selected = await prepare(approvedText, 'rust-chat-confirm');
+      assert.equal(count.get(accountId).total, before);
+      assert.ok(!(await decide(selected, 'approve')).isError);
+      const delivered = await poll('native text receipt after in-chat confirmation', async () => {
+        const receipt = await status(selected.approvalId);
+        return receipt.sent === true && receipt;
+      });
+      const sent = await (await nativeCall(primary + '/sends/' + encodeURIComponent(delivered.sendId), { token: scoped })).json();
+      assert.equal(sent.state, 'accepted');
+      assert.equal(sent.destination, chatId);
+      assert.match(sent.serverId, /^[1-9]\d{0,19}$/);
+      assert.ok(db.prepare('SELECT 1 FROM sends WHERE account=? AND server_id=?').get(accountId, sent.serverId));
+      const echoed = await poll('exact approved text appeared in the synthetic native conversation', async () => {
+        const page = await (await nativeCall(primary + '/threads/' + chatId + '/messages', { token: scoped })).json();
+        return page.items.find(item => item.serverId === sent.serverId);
+      });
+      assert.equal(echoed.body, approvedText);
+      await decide(selected, 'approve');
+      assert.equal((await status(selected.approvalId)).sendId, delivered.sendId);
+      assert.equal(count.get(accountId).total, before + 1);
+      const after = await policy();
+      assert.equal(after.mode, initial.mode);
+      assert.deepEqual(after.chatIds, initial.chatIds);
+      console.log('Isolated Rust upstream: no sends before a decision; cancel and replay 0 sends; approve and replay 1 send with a matching native server ID. Recipient kept its original policy.');
+    } finally { db.close(); }
   }
 
   async function verifyStickerSourcePolicy(client, sync) {

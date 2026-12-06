@@ -143,7 +143,14 @@ try {
   } }));
   const { tools } = await client.listTools();
   assert.ok(tools.every(tool => tool.outputSchema?.type === 'object'));
-  assert.equal(tools.length, 30);
+  assert.equal(tools.length, 31);
+  const textSender = tools.find(tool => tool.name === 'wechat_send_message');
+  const sendTemplate = textSender?._meta?.ui?.resourceUri;
+  assert.equal(sendTemplate, 'ui://stickos/wechat-send-confirmation-v1.html');
+  assert.equal(textSender.inputSchema.properties.requireConfirmation.type, 'boolean');
+  assert.deepEqual(tools.find(tool => tool.name === 'wechat_decide_chat_send')?._meta?.ui?.visibility, ['app']);
+  const cardResource = await client.readResource({ uri: sendTemplate });
+  assert.match(cardResource.contents[0].text, /确认发送/);
   assert.equal(tools.find(tool => tool.name === 'wechat_prepare_text_batch')?.annotations?.readOnlyHint, false);
   const login = tools.find(tool => tool.name === 'wechat_request_login');
   assert.deepEqual(login?.inputSchema.properties?.method?.enum, ['management', 'saved-device']);

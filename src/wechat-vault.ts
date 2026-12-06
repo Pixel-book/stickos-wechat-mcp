@@ -147,6 +147,7 @@ export interface SendDraft {
   grantId: string;
   idempotencyKey: string;
   direct?: true;
+  chatReview?: { label: string; sendId: string | null };
   nativeKeyScope?: 'grant';
   payload?: SendPayload;
   recipientKey?: string;
@@ -268,6 +269,7 @@ export class WxVault {
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS meta (id TEXT PRIMARY KEY, data BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS rules (chat_key TEXT PRIMARY KEY, retain INTEGER NOT NULL, data BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS blocked_recipients (chat_key TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, item_key TEXT NOT NULL UNIQUE, received INTEGER NOT NULL, data BLOB NOT NULL);
         CREATE INDEX IF NOT EXISTS events_received ON events(received);
         CREATE TABLE IF NOT EXISTS event_subscriptions (id TEXT PRIMARY KEY, expires INTEGER NOT NULL, data BLOB NOT NULL);
@@ -300,7 +302,8 @@ export class WxVault {
         this.retentionAt = Math.max(now, this.getMeta<number>('lastCleanup') ?? now);
         this.initializePermissions();
         this.recoverLegacyDrafts(this.retentionTime(now));
-        this.revokePendingSends(now, chatId => this.rule(chatId)?.send !== true);
+        this.revokePendingSends(now, (chatId, draft) => draft.chatReview
+          ? !this.chatReviewAllowed(chatId, draft.chatReview) : this.rule(chatId)?.send !== true);
         this.pruneRows(now);
       }).immediate();
     } catch (error) {
@@ -381,6 +384,15 @@ export class WxVault {
       .map((row) => this.open<Rule>('rules', row.chat_key, row.data));
   }
 
+  sendBlocked(chatId: string) {
+    return Boolean(this.db.prepare('SELECT 1 FROM blocked_recipients WHERE chat_key = ?').get(this.keyed('chat', chatId)));
+  }
+
+  chatReviewAllowed(chatId: string, review: NonNullable<SendDraft['chatReview']>) {
+    const rule = this.rule(chatId);
+    return review.sendId === null ? !rule && !this.sendBlocked(chatId) : rule?.send === true && rule.sendId === review.sendId;
+  }
+
   putRule(rule: Rule) {
     const key = this.keyed('chat', rule.chatId);
     this.db.prepare('INSERT OR REPLACE INTO rules VALUES (?, ?, ?)')
@@ -438,7 +450,13 @@ export class WxVault {
       if (!flags.listen && previous?.listen) {
         for (const item of this.webhookSubscriptions()) if (item.chatId === chatId) this.removeWebhookSubscription(item.id);
       }
-      if (!flags.send && previous?.send) this.revokePendingSends(now, target => target === chatId);
+      if (!flags.send) {
+        this.db.prepare('INSERT OR IGNORE INTO blocked_recipients VALUES (?)').run(key);
+        this.revokePendingSends(now, target => target === chatId);
+      } else {
+        this.db.prepare('DELETE FROM blocked_recipients WHERE chat_key = ?').run(key);
+        if (!previous?.send) this.revokePendingSends(now, (target, draft) => target === chatId && Boolean(draft.chatReview));
+      }
       if (!flags.listen && !flags.retain && !flags.send) {
         this.db.prepare('DELETE FROM rules WHERE chat_key = ?').run(key);
       } else {
@@ -737,7 +755,8 @@ export class WxVault {
     return this.readDraftRequest(this.draftRequest(grantId, idempotencyKey, payload, upload), this.sendDraftTime(now));
   }
 
-  queueDraft(grantId: string, idempotencyKey: string, payload: SendPayload, now: number, initial: 'pending' | 'upload' | 'direct' = 'pending'):
+  queueDraft(grantId: string, idempotencyKey: string, payload: SendPayload, now: number, initial: 'pending' | 'upload' | 'direct' = 'pending',
+    chatReview?: SendDraft['chatReview']):
     (SendDraft & { replayed?: true }) | 'conflict' | 'queue_full' {
     const request = this.draftRequest(grantId, idempotencyKey, payload, initial === 'upload');
     const { key, fingerprint } = request;
@@ -756,9 +775,9 @@ export class WxVault {
       const { count, bytes } = this.db.prepare("SELECT count(*) AS count, coalesce(sum(length(data)), 0) AS bytes FROM drafts WHERE state IN ('upload','pending')")
         .get() as { count: number; bytes: number };
       if (count >= 32) return 'queue_full' as const;
-      const draft = { id, grantId, idempotencyKey, nativeKeyScope: 'grant', payload, state: initial,
+      const draft = { id, grantId, idempotencyKey, nativeKeyScope: 'grant', payload, state: initial, chatReview,
         created: at, expires: at + draftLifetime } satisfies SendDraft;
-      const data = this.seal('drafts', id, { grantId, idempotencyKey, nativeKeyScope: draft.nativeKeyScope, payload });
+      const data = this.seal('drafts', id, { grantId, idempotencyKey, nativeKeyScope: draft.nativeKeyScope, payload, chatReview });
       if (bytes + data.length > pendingDraftByteLimit) return 'queue_full' as const;
       this.db.prepare('INSERT INTO drafts VALUES (?, ?, ?, ?, ?, ?, ?)').run(id, key, fingerprint, draft.created, draft.expires, draft.state, data);
       return draft;
@@ -815,7 +834,7 @@ export class WxVault {
 
   private decodeDraft(row: DraftRow): SendDraft {
     const { id, state, created, expires } = row;
-    const data = this.open<Pick<SendDraft, 'grantId' | 'idempotencyKey' | 'payload' | 'result' | 'direct' | 'recipientKey' | 'nativeKeyScope'>>(
+    const data = this.open<Pick<SendDraft, 'grantId' | 'idempotencyKey' | 'payload' | 'result' | 'direct' | 'recipientKey' | 'nativeKeyScope' | 'chatReview'>>(
       'drafts', id, row.data);
     return { id, state, created, expires, ...data };
   }
@@ -826,11 +845,11 @@ export class WxVault {
     return this.seal('drafts', draft.id, { grantId, idempotencyKey, direct, nativeKeyScope, recipientKey, result });
   }
 
-  private revokePendingSends(now: number, revoked: (chatId: string) => boolean) {
+  private revokePendingSends(now: number, revoked: (chatId: string, draft: SendDraft) => boolean) {
     const at = this.retentionTime(now);
     const update = this.db.prepare("UPDATE drafts SET state = 'denied', data = ?, expires = ? WHERE id = ?");
     for (const draft of this.pendingDrafts(now)) {
-      if (draft.payload && revoked(draft.payload.chatId)) {
+      if (draft.payload && revoked(draft.payload.chatId, draft)) {
         update.run(this.draftReceipt(draft, revokedSend), at + resultLifetime, draft.id);
       }
     }

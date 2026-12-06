@@ -29,7 +29,8 @@
 | `wechat_claim_chat_attachment` | 草稿卡片的内部工具。仅发起请求的 ChatGPT OAuth 授权可领取一次已批准的内容。`state: downloading` 时同一张卡可以继续核对缓存 |
 | `wechat_request_media_download` | 对已授权监听的会话和具体附件请求原生下载，核对提示后用 `wechat_get_media` 查询状态 |
 | `wechat_list_send_whitelist` | 查看发送权限和每分钟上限。指定 `chatId` 时，`mode` 是会话的配置，`textSendAvailability` 综合当前会话授权、OAuth 发送权限和微信连接。只有 `direct` 表示当前具备直发条件。客户端的操作确认单独生效 |
-| `wechat_send_message` | 逐条审批档返回草稿。长期授权档向微信提交普通文本。发起发送时回显请求中的 `chatId`。语音或工作流可传 `requireDirect: true`，没有长期授权时结束请求。每次新发送使用新的 `idempotencyKey`。断线找回旧回执时复用原键、会话和正文，结果会带 `replayed: true` |
+| `wechat_send_message` | 普通 Chat 对单个会话发送文字时，长期授权可直接提交。逐条审批或尚未配置权限的会话，可在聊天卡片核对收件人、账号 ID 和全文，点击确认只批准本条。明确禁止的目标会被拦截。传 `requireConfirmation: true` 可要求先看草稿。`requireDirect: true` 要求已有长期授权。重试同一次发送须复用原幂等键和正文 |
+| `wechat_decide_chat_send` | ChatGPT 确认卡内部工具。在原发起授权内确认或取消当前草稿。由卡片提交凭证，服务端根据草稿确定收件人和正文 |
 | `wechat_prepare_text_batch` | 给用户指定的 2 至 5 个不同会话生成相同文字的草稿。`chatIds` 中每一项都需要发送白名单授权，`idempotencyKey` 必填。每条返回独立 `approvalId`，由本人逐条批准 |
 | `wechat_reply_message` | 创建引用回复草稿。提交前核对原消息编号、所属会话、原生服务器 ID 和保留状态 |
 | `wechat_send_attachment` | 创建附件发送草稿。PNG、JPEG 和 UTF-8 TXT 的上限为 128 KiB，PDF、DOCX 和 XLSX 的上限为 1 MiB。本人可在管理页下载待发送附件核对 |
@@ -43,9 +44,9 @@
 
 配置已授权的 MCP 事件回调后，支持事件的客户端可订阅 `wechat.message.received`、`wechat.message.recalled` 和 `wechat.connection.changed`。前两项要求给出已授权监听的稳定 `chatId`。订阅入站消息时，可传 `kinds` 筛选类型，`batchWindowMs` 设置 1–60 秒的合并等待，最多一次交付 20 个消息编号。省略等待参数时逐条投递。收到标识后按需读正文或附件。状态工具的 `mcpEvents.mode` 显示未启用、仅发现回调或已配置。普通 Chat 可用 `wechat_list_events` 增量查询。 [MCP Events 配置](OPERATIONS.md#dot-的-mcp-events-订阅)
 
-发送类工具需要当前账号的发送 scope。网关验证目标白名单、账号状态和 OAuth 授权。会话可以禁止发送、逐条审批或长期授权。只有单会话的普通文本支持长期授权直接提交。附件、引用回复与批量发送草稿由本人逐条审批。客户端自己的操作确认继续适用。
+发送类工具需要当前账号的发送 scope。普通 Chat 对尚未配置的会话先核验原生微信收件人，再显示卡片。一次确认只对卡上这份文字有效。长期授权仍由本人在管理页设置。附件、引用回复、批量发送沿用现有白名单和管理页审批，ChatGPT 的平台确认照常生效。
 
-直接发送和逐条审批共用当前账号的每分钟上限。`ownerConfirmationRequired` 表示是否还需在 StickOS 管理页审批。`sent` 为 `true` 表示微信确认已发送，为 `false` 表示未发送，为 `null` 表示尚未确认。`deliveryStatus` 中 `accepted` 表示微信已受理。`message` 可以直接展示或读出当前进度。客户端用同一个 `approvalId` 查回执。频控拒发返回 `retryAt`，表示当前窗口最早可重试时间。届时如仍需发送，使用新的幂等键发起请求。网关保留加密回执，回执不包含正文。
+直接发送和逐条审批共用当前账号的每分钟上限。`ownerConfirmationRequired` 表示还需本人确认，`confirmationSurface: "chat_card"` 表示可在当前聊天卡片操作。`sent` 为 `true` 表示微信确认已发送，为 `false` 表示未发送，为 `null` 表示尚未确认。`deliveryStatus` 中 `accepted` 表示微信已受理。`message` 可以直接展示或读出当前进度。客户端用同一个 `approvalId` 查回执。频控拒发返回 `retryAt`，表示当前窗口最早可重试时间。届时如仍需发送，使用新的幂等键发起请求。网关保留加密回执，回执不包含正文。
 
 批量发送前先按联系人或群聊核对当前账号与 `chatId`，再用 `wechat_list_send_whitelist` 核对权限。任一目标缺少权限时整批无草稿。提交相同目标和正文时复用原幂等键。草稿五分钟有效，单条批准时会再次核对发送白名单、OAuth 权限和频率限制。
 
